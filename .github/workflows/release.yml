@@ -1,13 +1,29 @@
 name: Release
 
 on:
-    push:
-        tags: ["v*"]
+    schedule:
+        - cron: "0 13 * * 1"
+    workflow_dispatch:
+        inputs:
+            channel:
+                description: stable releases come from main; alpha and beta from any branch, a PR's included
+                type: choice
+                options: [stable, alpha, beta]
+                default: stable
 
 permissions: {}
 
+concurrency:
+    group: release
+
 jobs:
+    check:
+        uses: $/.github/workflows/ci.yml
+        permissions:
+            contents: read
+
     release:
+        needs: check
         runs-on: ubuntu-latest
         permissions:
             contents: write
@@ -17,14 +33,21 @@ jobs:
                   fetch-depth: 0
                   persist-credentials: false
             - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
-            - run: uv sync --locked
-            - run: uv run pre-commit run --all-files
-            - name: Tag matches the project version
-              run: test "${GITHUB_REF_NAME#v}" = "$(uv version --short)"
-            - name: Publish release with commit subjects since the previous tag as notes
+            - name: Release from conventional commits
               run: |
-                  prev=$(git describe --tags --abbrev=0 "$GITHUB_REF_NAME^" 2>/dev/null || true)
-                  git log --format='- %s' "${prev:+$prev..}$GITHUB_REF_NAME" > notes.md
-                  gh release create "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag
+                  set -euo pipefail
+                  channel="${CHANNEL:-stable}"
+                  if [ "$channel" = stable ]; then
+                      if [ "$GITHUB_REF_NAME" != main ]; then
+                          echo "::error::stable releases only come from main; choose alpha or beta for $GITHUB_REF_NAME"
+                          exit 1
+                      fi
+                      uv run --locked --only-group release semantic-release version
+                  else
+                      uv run --locked --only-group release semantic-release version \
+                          --as-prerelease --prerelease-token "$channel" \
+                          --no-commit --no-changelog --skip-build
+                  fi
               env:
+                  CHANNEL: ${{ inputs.channel }}
                   GH_TOKEN: ${{ github.token }}

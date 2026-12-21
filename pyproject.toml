@@ -26,6 +26,9 @@ dev = [
     "ruff>=0.17",
     "ty>=1",
 ]
+release = [
+    "python-semantic-release>=10",
+]
 
 [tool.uv]
 exclude-newer = "7 days"
@@ -52,3 +55,20 @@ ignore = ["ASYNC109", "ASYNC240", "TD003"]
 
 [tool.ty.environment]
 python-version = "3.12"
+
+[tool.semantic_release]
+version_toml = ["pyproject.toml:project.version"]
+build_command = "uv lock"
+assets = ["uv.lock"]
+commit_message = "chore: release {version}"
+commit_parser = "conventional"
+major_on_zero = false
+allow_zero_version = true
+
+[tool.semantic_release.branches.main]
+match = "^main$"
+
+[tool.semantic_release.branches.preview]
+match = "^(?!main$).+"
+prerelease = true
+prerelease_token = "alpha"

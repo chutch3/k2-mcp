@@ -64,16 +64,24 @@ Checks: ruff, ty, gitleaks, and
 
 ### Releasing
 
+Releases are automated with [python-semantic-release](https://python-semantic-release.readthedocs.io)
+from conventional commits. Pull requests are squash-merged, so the PR title becomes the commit
+on `main` and decides the bump: `feat:` is a minor release, `fix:` and `perf:` a patch, and
+`ci:`, `chore:`, `docs:`, `test:` don't release.
+
+- **Stable:** every Monday at 13:00 UTC, or on demand, the Release workflow runs every check,
+  then bumps the version, updates `CHANGELOG.md` and `uv.lock`, commits `chore: release X.Y.Z`,
+  tags it and publishes the GitHub release.
+- **Alpha / beta:** run the Release workflow on any branch, a PR's included, with channel
+  `alpha` or `beta`. It tags the branch's current commit (`v0.3.0-alpha.1`) and publishes a
+  GitHub prerelease without committing anything to the branch.
+
 ```sh
-uv version --bump patch   # or minor / major
-git commit -am "chore: release v$(uv version --short)"
-git tag "v$(uv version --short)"
-git push && git push --tags
+gh workflow run release.yml                                  # stable, from main
+gh workflow run release.yml --ref my-branch -f channel=alpha # prerelease from a branch
 ```
 
-CI runs every pre-commit hook on pushes and pull requests. Pushing a `v*` tag runs them
-again, checks the tag matches the project version, and publishes a GitHub release listing the
-commits since the previous tag.
+CI runs every pre-commit hook on pushes to `main` and on pull requests.
 
 ## License
 
