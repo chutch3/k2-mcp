@@ -1,0 +1,51 @@
+[project]
+name = "k2-mcp"
+version = "0.1.0"
+description = "MCP server and event watcher for a Creality K2 (+CFS) via Moonraker"
+requires-python = ">=3.12"
+dependencies = [
+    "av>=19.1.0",
+    "httpx>=0.29.0",
+    "mcp[cli]>=2.4.0",
+    "pillow>=13.0.0",
+    "websockets>=17.4",
+]
+
+[project.scripts]
+k2-mcp = "k2_mcp.server:main"
+k2-watch = "k2_mcp.watch:main"
+k2-snap = "k2_mcp.snap:main"
+
+[build-system]
+requires = ["uv_build>=0.13.13,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pre-commit>=4.7.0",
+    "ruff>=0.17.8",
+    "ty>=1.5.0",
+]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint]
+# agent-strict preset from https://github.com/chutch3/agent-hooks (presets/ruff.toml)
+extend-select = [
+    "E", "W", "F", "I", "UP", "B", "SIM", "ASYNC",
+    "ERA", "S110", "S112", "BLE", "E722", "T20", "PGH", "TD", "RET", "PIE",
+]
+# ASYNC109: `timeout` params here are HTTP timeouts, not cancellation scopes.
+# ASYNC240: only tiny local stat/mkdir calls; not worth a thread hop.
+# TD003: an owner is enough on a TODO.
+ignore = ["ASYNC109", "ASYNC240", "TD003"]
+
+[tool.ruff.lint.per-file-ignores]
+# k2-snap and k2-watch are CLIs: printing is their output.
+"src/k2_mcp/snap.py" = ["T201"]
+"src/k2_mcp/watch.py" = ["T201"]
+
+[tool.ty.environment]
+python-version = "3.12"

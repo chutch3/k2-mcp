@@ -1,0 +1,67 @@
+# k2-mcp
+
+An MCP server and command-line tools for a **Creality K2** (with CFS) over the local
+network. It talks to the printer's Moonraker API, Creality's own LAN websocket, and its
+WebRTC camera.
+
+## Setup
+
+Requires [uv](https://docs.astral.sh/uv/) and the printer on your network.
+
+```sh
+git clone https://github.com/chutch3/k2-mcp && cd k2-mcp
+uv sync
+export K2_HOST=192.0.2.10   # your printer's IP or hostname
+```
+
+Register the MCP server with Claude Code:
+
+```sh
+claude mcp add k2 --scope user -e K2_HOST=192.0.2.10 -- uv run --directory /path/to/k2-mcp k2-mcp
+```
+
+### Camera (optional)
+
+The K2 camera only speaks WebRTC, so snapshots go through a local
+[go2rtc](https://github.com/AlexxIT/go2rtc) bridge using its built-in Creality support.
+Download the go2rtc binary for your platform into `bin/go2rtc`; `go2rtc.yaml` binds its API
+to localhost only. The `snapshot` tool starts the bridge when it's needed.
+
+## MCP tools
+
+| tool | what it does |
+|---|---|
+| `status` | state, file, progress, layer (from the printer), time left, temperatures, CFS slot colours, error flags |
+| `wait` | block until `bed_soaked`, `first_layer`, `paused`, `done` or any change; returns early on errors |
+| `heat`, `move_bed` | set bed/nozzle targets (bounded); move the bed when idle |
+| `pause`, `resume`, `cancel` | job control (`cancel` needs `confirm=True`) |
+| `snapshot`, `light` | camera frame (optional zoom/crop); chamber light |
+| `timelapses`, `download_timelapse` | list and download the printer's own timelapse videos |
+| `files`, `upload`, `history` | G-code on the printer, upload (optionally start), past jobs |
+| `diagnose` | recent errors from the console and `klippy.log`, with known K2 codes explained |
+| `gcode` | raw G-code, with config-changing commands blocked |
+
+## Command-line tools
+
+```sh
+uv run k2-watch --until done --progress 25   # one line per event: first layer, pauses, errors, finish
+uv run k2-snap                               # camera preview in the terminal
+uv run k2-snap --live                        # live video in the browser
+```
+
+`k2-watch` subscribes to Moonraker's websocket, so events arrive as they happen. It's
+designed to run as a background task an agent can react to.
+
+## Development
+
+```sh
+uv sync
+uv run pre-commit install
+```
+
+Checks: ruff, ty, gitleaks, and
+[agent-hooks](https://github.com/chutch3/agent-hooks) (`no-untagged-comments`).
+
+## License
+
+MIT

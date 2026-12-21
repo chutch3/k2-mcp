@@ -1,0 +1,12 @@
+# go2rtc bridge for the K2's WebRTC camera. K2_HOST (printer IP/hostname) comes from the
+# environment; the API listens on localhost only and no other servers are started.
+api:
+  listen: "127.0.0.1:1984"
+rtsp:
+  listen: ""
+webrtc:
+  listen: ""
+streams:
+  k2: webrtc:http://${K2_HOST}:8000/call/webrtc_local#format=creality
+log:
+  level: warn

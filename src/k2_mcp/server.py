@@ -1,0 +1,519 @@
+"""K2 MCP: compact, retry-tolerant tools for a Creality K2 (+CFS) via Moonraker."""
+
+import asyncio
+import contextlib
+import io
+import logging
+import os
+import re
+import subprocess
+import time
+from pathlib import Path
+
+import httpx
+from mcp.server.mcpserver import Image, MCPServer
+
+from k2_mcp.creality import CREALITY_ERRORS, creality, creality_set
+from k2_mcp.gcodefile import layer_offset
+
+HOST = os.environ.get("K2_HOST", "").strip()
+BASE = f"http://{HOST}:7125"
+NO_HOST = "K2_HOST is not set: give the printer's IP or hostname in the K2_HOST environment variable"
+MAX_BED, MAX_NOZZLE = 110, 300
+BLOCKED_GCODE = ("SAVE_CONFIG", "FIRMWARE_RESTART", "RESTART", "M112")
+
+KNOWN_CODES = {
+    "key768": "G28 Z detection timeout: the bed-height probe failed during homing. "
+    "Usually a cold bed drifting while it heats, or a blob on the nozzle. "
+    "Fix: preheat the bed ~15 min (heat bed=60 + wait until=bed_soaked), "
+    "clean the nozzle tip and the bed centre.",
+}
+
+logging.getLogger("httpx").setLevel(logging.WARNING)
+mcp = MCPServer("k2")
+
+# note: routine CFS RS-485 polling chatter in klippy.log, not real problems.
+LOG_NOISE = ("get response or timeout", "buf_len = 0x0", "cmd_485_send_data_with_response timeout")
+
+
+async def _req(method: str, path: str, tries: int = 4, timeout: float = 15, **kw):
+    """Moonraker HTTP call with retries: printers often sit on flaky Wi-Fi."""
+    if not HOST:
+        raise RuntimeError(NO_HOST)
+    last = None
+    for i in range(tries):
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as c:
+                r = await c.request(method, BASE + path, **kw)
+            r.raise_for_status()
+            return r
+        except (httpx.HTTPError, ValueError) as e:
+            last = e
+            if isinstance(e, httpx.HTTPStatusError) and e.response.status_code < 500:
+                break
+            await asyncio.sleep(1.5 * (i + 1))
+    raise RuntimeError(f"printer unreachable or refused ({method} {path}): {last}")
+
+
+async def _query(*objs: str) -> dict:
+    q = "&".join(o.replace(" ", "%20") for o in objs)
+    r = await _req("GET", f"/printer/objects/query?{q}")
+    return r.json()["result"]["status"]
+
+
+async def _gcode(script: str) -> str:
+    r = await _req("POST", "/printer/gcode/script", params={"script": script}, tries=1, timeout=120)
+    return r.json().get("result", "ok")
+
+
+async def _metadata(filename: str) -> dict:
+    if not filename:
+        return {}
+    try:
+        r = await _req("GET", "/server/files/metadata", params={"filename": filename}, tries=2)
+        return r.json()["result"]
+    except RuntimeError:
+        return {}
+
+
+def _hms(sec) -> str:
+    sec = int(sec or 0)
+    return f"{sec // 3600}h{sec % 3600 // 60:02d}m"
+
+
+def _hex(v: str) -> str:
+    """CFS colour value to hex: '0fc9da9' -> #FC9DA9."""
+    return "#" + v[-6:].upper() if v and v not in ("-1", "None") and len(v) >= 6 else "-"
+
+
+async def _state() -> dict:
+    s = await _query(
+        "print_stats",
+        "virtual_sdcard",
+        "extruder",
+        "heater_bed",
+        "toolhead",
+        "box",
+        "pause_resume",
+        "idle_timeout",
+        "temperature_sensor chamber_temp",
+    )
+    ps = s["print_stats"]
+    meta = await _metadata(ps.get("filename", ""))
+    try:
+        cr = await creality(HOST, listen=2)
+    except CREALITY_ERRORS:  # note: optional extra; never fail status on it
+        cr = {}
+    return {"s": s, "ps": ps, "meta": meta, "cr": cr}
+
+
+def _cfs_lines(box: dict) -> list[str]:
+    out = []
+    for unit in ("T1", "T2", "T3", "T4"):
+        u = box.get(unit) or {}
+        cols = u.get("color_value") or []
+        if not cols or all(c in ("-1", None) for c in cols):
+            continue
+        slots = " ".join(f"{'ABCD'[i]}={_hex(c)}" for i, c in enumerate(cols))
+        extra = []
+        if u.get("temperature") not in (None, "-1"):
+            extra.append(f"{u['temperature']}°C")
+        if u.get("dry_and_humidity") not in (None, "-1"):
+            extra.append(f"RH {u['dry_and_humidity']}%")
+        out.append(f"CFS {unit}: {slots}" + (f" ({', '.join(extra)})" if extra else ""))
+    return out
+
+
+def _format(st: dict) -> str:
+    s, ps, meta = st["s"], st["ps"], st["meta"]
+    ex, bed, th = s["extruder"], s["heater_bed"], s["toolhead"]
+    ch = s.get("temperature_sensor chamber_temp", {})
+    lines = [f"state: {ps['state']}" + (f" — {ps['message']}" if ps.get("message") else "")]
+    if ps.get("filename"):
+        prog = s["virtual_sdcard"].get("progress", 0) or 0
+        line = (
+            f"file: {ps['filename']} | {prog * 100:.1f}% | printing {_hms(ps['print_duration'])}"
+            f" (total {_hms(ps['total_duration'])})"
+        )
+        est = meta.get("estimated_time")
+        if est and ps["state"] == "printing" and prog > 0.01:
+            line += f" | ~{_hms(max(est * (1 - prog), 0))} left (slicer est {_hms(est)})"
+        lines.append(line)
+        z = th["position"][2]
+        lh, flh = meta.get("layer_height"), meta.get("first_layer_height")
+        cr = st.get("cr") or {}
+        if ps["state"] in ("printing", "paused") and cr.get("TotalLayer"):
+            left = cr.get("printLeftTime")
+            lines.append(
+                f"layer {cr.get('layer')}/{cr['TotalLayer']} | z {z:.2f} mm"
+                + (f" | printer says {_hms(left)} left" if left else "")
+            )
+        elif ps["state"] in ("printing", "paused") and lh and flh and z >= flh:
+            layer = round((z - flh) / lh) + 1
+            total = meta.get("object_height") and round((meta["object_height"] - flh) / lh) + 1
+            lines.append(f"z {z:.2f} mm ≈ layer {layer}" + (f"/{total}" if total else ""))
+    lines.append(
+        f"nozzle {ex['temperature']:.0f}/{ex['target']:.0f}°C | bed {bed['temperature']:.0f}/"
+        f"{bed['target']:.0f}°C | chamber {ch.get('temperature', 0):.0f}°C"
+        f" | homed '{th.get('homed_axes', '')}'"
+    )
+    lines += _cfs_lines(s.get("box", {}))
+    err = (st.get("cr") or {}).get("err") or {}
+    if err.get("errcode") or err.get("key"):
+        lines.append(
+            f"printer error flag: code {err.get('errcode')} key {err.get('key')} {err.get('value', '')}"
+        )
+    return "\n".join(lines)
+
+
+@mcp.tool()
+async def status() -> str:
+    """One compact snapshot: print state/file/progress/ETA/layer, temps, CFS slot colours."""
+    return _format(await _state())
+
+
+PROJECT = Path(__file__).resolve().parents[2]
+GO2RTC = "http://127.0.0.1:1984"
+
+
+async def _go2rtc_up() -> bool:
+    try:
+        async with httpx.AsyncClient(timeout=3) as c:
+            return (await c.get(f"{GO2RTC}/api")).status_code == 200
+    except httpx.HTTPError:
+        return False
+
+
+@mcp.tool()
+async def light(on: bool) -> str:
+    """Turn the K2 chamber light on or off."""
+    st = await creality_set(HOST, lightSw=1 if on else 0)
+    return f"light is {'on' if st.get('lightSw') else 'off'}"
+
+
+@mcp.tool()
+async def snapshot(
+    max_width: int = 1024, keep_light: bool = False, zoom: float = 1.0, cx: float = 0.5, cy: float = 0.5
+) -> Image | str:
+    """Current camera frame from the K2. Turns the chamber light on for the shot and back off
+    afterwards unless it was already on or keep_light=True. Starts the local go2rtc bridge if needed.
+    zoom (1–6) crops around (cx, cy), given as fractions of the frame (0,0 = top-left); the camera
+    looks across the bed from the front, so the plate centre sits around cx 0.5, cy 0.5."""
+    light_was_on = True
+    try:
+        light_was_on = bool((await creality(HOST, listen=1.5)).get("lightSw"))
+        if not light_was_on:
+            await creality_set(HOST, lightSw=1)
+    except CREALITY_ERRORS:  # note: the light is a nicety; still take the frame
+        light_was_on = True
+    try:
+        return await _grab_frame(max_width, zoom, cx, cy)
+    finally:
+        if not light_was_on and not keep_light:
+            with contextlib.suppress(*CREALITY_ERRORS):
+                await creality_set(HOST, lightSw=0)
+
+
+async def _grab_frame(max_width: int, zoom: float = 1.0, cx: float = 0.5, cy: float = 0.5) -> Image | str:
+    """One frame via the local go2rtc bridge (the K2 camera only speaks WebRTC)."""
+    if not await _go2rtc_up():
+        exe, cfg = PROJECT / "bin" / "go2rtc", PROJECT / "go2rtc.yaml"
+        if not exe.exists():
+            return f"camera bridge missing: expected {exe}"
+        subprocess.Popen(  # noqa: ASYNC220 - detached background bridge, returns immediately
+            [str(exe), "-config", str(cfg)],
+            cwd=PROJECT,
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        for _ in range(20):
+            await asyncio.sleep(0.5)
+            if await _go2rtc_up():
+                break
+        else:
+            return "camera bridge didn't start"
+    try:
+        async with httpx.AsyncClient(timeout=30) as c:
+            r = await c.get(f"{GO2RTC}/api/frame.mp4", params={"src": "k2"})
+            r.raise_for_status()
+    except httpx.HTTPError as e:
+        return f"no frame from camera: {e}"
+    import av
+    from PIL import Image as PILImage
+
+    with av.open(io.BytesIO(r.content), mode="r") as box:
+        frame = next(box.decode(video=0), None)
+    if frame is None:
+        return "camera returned no decodable frame"
+    img = frame.to_image()
+    zoom = min(max(zoom, 1.0), 6.0)
+    if zoom > 1:
+        w, h = img.width / zoom, img.height / zoom
+        left = min(max(cx * img.width - w / 2, 0), img.width - w)
+        top = min(max(cy * img.height - h / 2, 0), img.height - h)
+        img = img.crop((round(left), round(top), round(left + w), round(top + h)))
+        img = img.resize((max_width, round(img.height * max_width / img.width)), PILImage.Resampling.LANCZOS)
+    elif img.width > max_width:
+        img = img.resize((max_width, round(img.height * max_width / img.width)), PILImage.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    img.save(buf, "JPEG", quality=80)
+    return Image(data=buf.getvalue(), format="jpeg")
+
+
+VIDEO_DIR = Path(os.environ.get("K2_VIDEO_DIR", "~/Videos/k2-timelapses")).expanduser()
+
+
+async def _videos() -> list[dict]:
+    cr = await creality(HOST, "reqElapseVideoList", listen=5)
+    return sorted(cr.get("elapseVideoList") or [], key=lambda v: v.get("starttime", 0), reverse=True)
+
+
+@mcp.tool()
+async def timelapses(limit: int = 10) -> str:
+    """Timelapse videos stored on the printer (newest first) with their ids."""
+    vids = (await _videos())[:limit]
+    if not vids:
+        return "no timelapses on the printer"
+    return "\n".join(
+        f"{v['videoid']}  {v['dateTime']}  {v.get('duration', 0)}s video  "
+        f"{v.get('size', 0) / 1e6:.0f} MB  print {_hms(v.get('printtime'))}  {v.get('gcodename')}"
+        for v in vids
+    )
+
+
+@mcp.tool()
+async def download_timelapse(video_id: str = "latest") -> str:
+    """Download a timelapse to ~/Videos/k2-timelapses (video_id from timelapses(), or 'latest')."""
+    vids = await _videos()
+    v = (
+        vids[0]
+        if video_id == "latest" and vids
+        else next((x for x in vids if x["videoid"] == video_id), None)
+    )
+    if not v:
+        return f"no timelapse with id {video_id}"
+    stem = re.sub(r"[^\w+.-]+", "_", Path(v.get("gcodename") or v["videoname"]).stem)
+    dest = VIDEO_DIR / f"{v['dateTime'][:16].replace(' ', '_').replace(':', '')}_{stem}.mp4"
+    if dest.exists() and dest.stat().st_size == v.get("size"):
+        return f"already downloaded: {dest}"
+    VIDEO_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(".part")
+    url = f"http://{HOST}/downloads/video/{v['videoname']}"
+    async with (
+        httpx.AsyncClient(timeout=httpx.Timeout(60, read=120)) as c,
+        c.stream("GET", url) as r,
+    ):
+        r.raise_for_status()
+        with tmp.open("wb") as fh:
+            async for chunk in r.aiter_bytes(1 << 20):
+                fh.write(chunk)
+    if v.get("size") and tmp.stat().st_size != v["size"]:
+        return f"incomplete download ({tmp.stat().st_size} of {v['size']} bytes), kept at {tmp}"
+    tmp.rename(dest)
+    return f"saved {dest} ({dest.stat().st_size / 1e6:.0f} MB, {v.get('duration')}s)"
+
+
+@mcp.tool()
+async def heat(bed: float | None = None, nozzle: float | None = None) -> str:
+    """Set bed and/or nozzle target °C (0 = off). Doesn't wait; use wait(until='bed_soaked')."""
+    cmds = []
+    if bed is not None:
+        if not 0 <= bed <= MAX_BED:
+            return f"refused: bed must be 0–{MAX_BED}"
+        cmds.append(f"M140 S{bed:g}")
+    if nozzle is not None:
+        if not 0 <= nozzle <= MAX_NOZZLE:
+            return f"refused: nozzle must be 0–{MAX_NOZZLE}"
+        cmds.append(f"M104 S{nozzle:g}")
+    if not cmds:
+        return "nothing to do"
+    await _gcode("\n".join(cmds))
+    return "set: " + ", ".join(cmds) + "\n" + _format(await _state())
+
+
+@mcp.tool()
+async def move_bed(z: float) -> str:
+    """Move the bed to absolute Z mm (bigger = further from nozzle). Only when idle and homed."""
+    st = await _state()
+    if st["ps"]["state"] in ("printing", "paused"):
+        return "refused: a print is active"
+    if "z" not in st["s"]["toolhead"].get("homed_axes", ""):
+        return "refused: Z not homed (home first with gcode('G28'))"
+    if not 0 <= z <= 250:
+        return "refused: z must be 0–250"
+    await _gcode(f"G90\nG1 Z{z:g} F600")
+    return f"moved bed to Z{z:g}"
+
+
+@mcp.tool()
+async def pause() -> str:
+    """Pause the running print."""
+    await _gcode("PAUSE")
+    return _format(await _state())
+
+
+@mcp.tool()
+async def resume() -> str:
+    """Resume a paused print (e.g. after inserting a blade/magnet at a planned pause)."""
+    await _gcode("RESUME")
+    return _format(await _state())
+
+
+@mcp.tool()
+async def cancel(confirm: bool = False) -> str:
+    """Cancel the print. Requires confirm=True; only after the user explicitly asks."""
+    if not confirm:
+        return "not cancelled: pass confirm=True once the user has asked to cancel"
+    await _gcode("CANCEL_PRINT")
+    return _format(await _state())
+
+
+@mcp.tool()
+async def gcode(script: str) -> str:
+    """Run raw G-code / Klipper commands (newline-separated). Config-changing commands are blocked."""
+    up = script.upper()
+    if any(b in up for b in BLOCKED_GCODE):
+        return f"refused: contains one of {BLOCKED_GCODE}"
+    return f"result: {await _gcode(script)}"
+
+
+@mcp.tool()
+async def wait(until: str = "change", timeout_min: float = 20, soak_min: float = 15) -> str:
+    """Block until an event, then return status. until: bed_soaked | first_layer | paused | done | change.
+    Always returns early if the print errors, pauses, is cancelled or finishes. Max 55 min per call."""
+    deadline = time.monotonic() + min(timeout_min, 55) * 60
+    start = await _state()
+    s0 = start["ps"]["state"]
+    reached_at = None
+    misses = 0
+    layer2_file, layer2 = None, None
+    while time.monotonic() < deadline:
+        try:
+            st = await _state()
+            misses = 0
+        except RuntimeError:
+            misses += 1
+            if misses >= 8:
+                return "lost contact with the printer for several minutes"
+            await asyncio.sleep(20)
+            continue
+        ps, s = st["ps"], st["s"]
+        state = ps["state"]
+        why = None
+        if state in ("error", "cancelled") and state != s0:
+            why = f"print {state}"
+        elif state == "complete" and s0 != "complete":
+            why = "print finished"
+        elif state == "paused" and s0 != "paused":
+            why = "print paused"
+        elif until == "change" and state != s0:
+            why = f"state {s0} → {state}"
+        elif until == "first_layer" and state == "printing":
+            if ps.get("filename") != layer2_file:
+                layer2_file = ps.get("filename")
+                layer2 = await layer_offset(BASE, layer2_file)
+                if layer2 is None:
+                    return "can't find layer markers in this file; use status() to follow it\n" + _format(st)
+            if layer2 is not None and (s["virtual_sdcard"].get("file_position") or 0) >= layer2:
+                why = "first layer done"
+        elif until == "bed_soaked":
+            bed = s["heater_bed"]
+            if bed["target"] <= 0:
+                why = "bed target is off"
+            elif bed["temperature"] >= bed["target"] - 1:
+                reached_at = reached_at or time.monotonic()
+                if time.monotonic() - reached_at >= soak_min * 60:
+                    why = f"bed held {bed['target']:.0f}°C for {soak_min:g} min"
+            if state == "printing":
+                why = "print started"
+        if why:
+            return f"{why} ({time.strftime('%H:%M')})\n" + _format(st)
+        await asyncio.sleep(30)
+    return f"timeout, still waiting for {until} ({time.strftime('%H:%M')})\n" + _format(await _state())
+
+
+@mcp.tool()
+async def files(limit: int = 8) -> str:
+    """Most recent G-code files on the printer."""
+    r = await _req("GET", "/server/files/list", params={"root": "gcodes"})
+    fl = sorted(r.json()["result"], key=lambda f: f.get("modified", 0), reverse=True)[:limit]
+    return "\n".join(
+        f"{time.strftime('%m-%d %H:%M', time.localtime(f['modified']))}  {f['path']}" for f in fl
+    )
+
+
+@mcp.tool()
+async def upload(path: str, start: bool = False) -> str:
+    """Upload a local .gcode file to the printer; start=True also starts it (only when the user asked)."""
+    p = Path(path).expanduser()
+    if p.suffix != ".gcode" or not p.is_file():
+        return f"refused: {p} is not an existing .gcode file"
+    data = {"root": "gcodes", "print": "true" if start else "false"}
+    with p.open("rb") as fh:
+        r = await _req(
+            "POST",
+            "/server/files/upload",
+            tries=1,
+            timeout=600,
+            files={"file": (p.name, fh, "application/octet-stream")},
+            data=data,
+        )
+    res = r.json()
+    return f"uploaded {res.get('item', {}).get('path', p.name)}; started={res.get('print_started', False)}"
+
+
+@mcp.tool()
+async def history(limit: int = 5) -> str:
+    """Recent print jobs: result, duration, filament."""
+    r = await _req("GET", "/server/history/list", params={"limit": limit, "order": "desc"})
+    out = []
+    for j in r.json()["result"]["jobs"]:
+        t = time.strftime("%m-%d %H:%M", time.localtime(j["start_time"]))
+        out.append(
+            f"{t} {j['status']:<10} print {_hms(j['print_duration'])} total {_hms(j['total_duration'])} "
+            f"{j['filament_used'] / 1000:.1f} m  {j['filename']}"
+        )
+    return "\n".join(out) or "no jobs"
+
+
+@mcp.tool()
+async def diagnose(lines: int = 15) -> str:
+    """Recent errors/warnings from the console and klippy.log, with known K2 error codes explained."""
+    out = []
+    try:
+        r = await _req("GET", "/server/gcode_store", params={"count": 200})
+        msgs = [
+            m["message"]
+            for m in r.json()["result"]["gcode_store"]
+            if m["message"].startswith("!!") or re.search(r"key\d{3}", m["message"])
+        ]
+        out.append("console:\n" + "\n".join(msgs[-lines:]) if msgs else "console: no errors")
+    except RuntimeError as e:
+        out.append(f"console: {e}")
+    try:
+        r = await _req("GET", "/server/files/klippy.log", headers={"Range": "bytes=-300000"}, timeout=30)
+        bad = [
+            line
+            for line in r.text.splitlines()
+            if re.search(r"error|exception|shutdown|timeout|key\d{3}", line, re.IGNORECASE)
+            and not any(n in line for n in LOG_NOISE)
+        ]
+        out.append(
+            "klippy.log:\n" + "\n".join(b[:200] for b in bad[-lines:]) if bad else "klippy.log: nothing"
+        )
+    except RuntimeError as e:
+        out.append(f"klippy.log: {e}")
+    text = "\n".join(out)
+    for code, why in KNOWN_CODES.items():
+        if code in text:
+            text += f"\n\n{code}: {why}"
+    return text
+
+
+def main() -> None:
+    mcp.run()
+
+
+if __name__ == "__main__":
+    main()

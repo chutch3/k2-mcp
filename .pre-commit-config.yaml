@@ -1,0 +1,56 @@
+# See https://pre-commit.com for more information
+# Install once: uv run pre-commit install
+# Presets: https://github.com/chutch3/agent-hooks (ruff rules in pyproject.toml, .gitleaks.toml)
+repos:
+    - repo: https://github.com/pre-commit/pre-commit-hooks
+      rev: v6.0.0
+      hooks:
+          - id: trailing-whitespace
+          - id: end-of-file-fixer
+          - id: check-yaml
+          - id: check-toml
+          - id: check-added-large-files
+          - id: check-executables-have-shebangs
+          - id: check-shebang-scripts-are-executable
+          - id: detect-private-key
+          - id: mixed-line-ending
+            args: [--fix=lf]
+
+    - repo: https://github.com/astral-sh/ruff-pre-commit
+      rev: v0.17.8
+      hooks:
+          - id: ruff-check
+            args: [--fix]
+          - id: ruff-format
+
+    - repo: https://github.com/astral-sh/uv-pre-commit
+      rev: 0.13.13
+      hooks:
+          - id: uv-lock
+
+    - repo: https://github.com/gitleaks/gitleaks
+      rev: v8.30.1
+      hooks:
+          - id: gitleaks
+
+    - repo: https://github.com/chutch3/agent-hooks
+      rev: v0.1.0
+      hooks:
+          - id: no-untagged-comments
+
+    - repo: local
+      hooks:
+          - id: ty
+            name: Type-check (ty)
+            entry: uv run --frozen ty check
+            language: system
+            types: [python]
+            pass_filenames: false
+
+          - id: no-chat-artifacts
+            name: No chat artifacts
+            language: pygrep
+            entry: "(?i)(here'?s the (updated|revised|modified|complete|full) (code|version|file)|as an ai (language )?model|i hope this helps|let me know if you (need|want|have))"
+            types: [text]
+            exclude_types: [markdown]
+            exclude: ^\.pre-commit-config\.yaml$
