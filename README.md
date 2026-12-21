@@ -72,8 +72,8 @@ git push && git push --tags
 ```
 
 CI runs every pre-commit hook on pushes and pull requests. Pushing a `v*` tag runs them
-again, checks the tag matches the project version, and publishes a GitHub release with
-generated notes.
+again, checks the tag matches the project version, and publishes a GitHub release listing the
+commits since the previous tag.
 
 ## License
 

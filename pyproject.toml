@@ -4,10 +4,10 @@ version = "0.1.0"
 description = "MCP server and event watcher for a Creality K2 (+CFS) via Moonraker"
 requires-python = ">=3.12"
 dependencies = [
-    "av>=19.1.0",
-    "httpx>=0.29.0",
-    "mcp[cli]>=2.4.0",
-    "pillow>=13.0.0",
+    "av>=19.1",
+    "httpx>=0.29",
+    "mcp[cli]>=2.3",
+    "pillow>=13.0",
     "websockets>=17.4",
 ]
 
@@ -22,10 +22,13 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
-    "pre-commit>=4.7.0",
-    "ruff>=0.17.8",
-    "ty>=1.5.0",
+    "pre-commit>=4.7",
+    "ruff>=0.17",
+    "ty>=1",
 ]
+
+[tool.uv]
+exclude-newer = "7 days"
 
 [tool.ruff]
 line-length = 110
