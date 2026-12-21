@@ -32,7 +32,7 @@ to localhost only. The `snapshot` tool starts the bridge when it's needed.
 | tool | what it does |
 |---|---|
 | `status` | state, file, progress, layer (from the printer), time left, temperatures, CFS slot colours, error flags |
-| `wait` | block until `bed_soaked`, `first_layer`, `paused`, `done` or any change; returns early on errors |
+| `wait` | block until `hot` (heaters at target), `bed_soaked`, `first_layer`, `paused`, `done` or any change; returns early on errors |
 | `heat`, `move_bed` | set bed/nozzle targets (bounded); move the bed when idle |
 | `pause`, `resume`, `cancel` | job control (`cancel` needs `confirm=True`) |
 | `snapshot`, `light` | camera frame (optional zoom/crop); chamber light |
