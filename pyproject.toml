@@ -49,9 +49,10 @@ extend-select = [
 ignore = ["ASYNC109", "ASYNC240", "TD003"]
 
 [tool.ruff.lint.per-file-ignores]
-# k2-snap and k2-watch are CLIs: printing is their output.
+# k2-snap and k2-watch are CLIs: printing is their output (notify reports failed alerts on stderr).
 "src/k2_mcp/snap.py" = ["T201"]
 "src/k2_mcp/watch.py" = ["T201"]
+"src/k2_mcp/notify.py" = ["T201"]
 
 [tool.ty.environment]
 python-version = "3.12"

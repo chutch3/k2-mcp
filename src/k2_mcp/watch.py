@@ -8,6 +8,7 @@ exits when the --until event happens or the print ends/fails.
   k2-watch --until bed_soaked --soak 15
   k2-watch --until any            # exit on the first event
   k2-watch --progress 25          # also report every 25 %
+  k2-watch --ntfy https://ntfy.sh/your-topic   # also push alerts to your phone (or set K2_NTFY)
 """
 
 import argparse
@@ -22,6 +23,7 @@ import httpx
 import websockets
 
 from k2_mcp.gcodefile import layer_offset
+from k2_mcp.notify import Ntfy
 
 HOST = os.environ.get("K2_HOST", "").strip()
 WS = f"ws://{HOST}:7125/websocket"
@@ -40,8 +42,13 @@ TERMINAL = {"complete", "error", "cancelled"}
 DRIFT_C, DRIFT_S = 10, 45  # note: heater off target by >10 °C for >45 s while printing = problem
 
 
+NOTIFY: Ntfy | None = None
+
+
 def emit(event: str, detail: str = "") -> None:
     print(f"{time.strftime('%H:%M:%S')} {event}" + (f" — {detail}" if detail else ""), flush=True)
+    if NOTIFY:
+        NOTIFY.event(event, detail)
 
 
 def merge(dst: dict, src: dict) -> None:
@@ -157,7 +164,9 @@ class Watcher:
                 if h == "heater_bed":
                     self.bed_reached_at, self.soak_reported = None, False
                 continue
-            if self.reached[h] != tgt and temp >= tgt - 1:
+            # important: within 2 °C either way; cooling towards a lower target (the K2 drops
+            # the nozzle to 140 °C to probe) must not count as reached, or it reads as drift.
+            if self.reached[h] != tgt and abs(temp - tgt) <= 2:
                 self.reached[h] = tgt
                 if h == "heater_bed":
                     self.bed_reached_at, self.soak_reported = now, False
@@ -196,6 +205,14 @@ class Watcher:
 
 
 async def run(args) -> int:
+    try:
+        return await watch(args)
+    finally:
+        if NOTIFY:
+            await NOTIFY.drain()
+
+
+async def watch(args) -> int:
     w = Watcher(args)
     down_since = None
     while not w.done:
@@ -279,7 +296,14 @@ def main() -> None:
         "--wait-start", action="store_true", help="with --until done: keep waiting if no print is running yet"
     )
     p.add_argument("--offline-min", type=float, default=10, help="give up after N min unreachable")
+    p.add_argument(
+        "--ntfy",
+        metavar="URL",
+        help="push alerts to this ntfy topic URL (default: $K2_NTFY; $K2_NTFY_TOKEN for a private server)",
+    )
     args = p.parse_args()
+    global NOTIFY
+    NOTIFY = Ntfy.from_env(args.ntfy)
     if not HOST:
         sys.exit("set K2_HOST to the printer's IP or hostname")
     try:
