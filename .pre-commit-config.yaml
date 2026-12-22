@@ -55,7 +55,9 @@ repos:
 
           - id: uv-audit
             name: Audit dependencies (uv audit)
-            entry: uv audit --frozen --preview-features audit-command
+            # note: Pillow ImageMath advisory, no fixed release yet and k2-mcp never uses ImageMath;
+            # --ignore-until-fixed makes the audit fail again once a fix ships.
+            entry: uv audit --frozen --preview-features audit-command --ignore-until-fixed GHSA-rr9w-vmjp-9cg9
             language: system
             files: ^(uv\.lock|pyproject\.toml)$
             pass_filenames: false
