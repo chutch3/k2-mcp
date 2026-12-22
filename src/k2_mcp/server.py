@@ -61,9 +61,47 @@ async def _query(*objs: str) -> dict:
     return r.json()["result"]["status"]
 
 
-async def _gcode(script: str) -> str:
-    r = await _req("POST", "/printer/gcode/script", params={"script": script}, tries=1, timeout=120)
+STILL_RUNNING = "sent; the printer is still running it (check status or wait before sending it again)"
+
+
+def _error_text(r: httpx.Response) -> str:
+    """Dig the readable message out of Moonraker's error; the K2 nests Klipper's as text."""
+    try:
+        msg = r.json()["error"]
+        msg = str(msg.get("message", msg) if isinstance(msg, dict) else msg)
+    except (ValueError, KeyError):
+        msg = r.text
+    # note: the K2's message is a repr like {'error': ..., 'message': '{"code":"key69", "msg": "..."}'}
+    inner = re.search(r'"msg":\s*"((?:[^"\\]|\\.)*)"', msg)
+    code = re.search(r'"code":\s*"(key\d+)"', msg)
+    if inner:
+        text = inner.group(1).replace("\\'", "'").replace('\\"', '"')
+        return text + (f" ({code.group(1)})" if code else "")
+    return msg[:200]
+
+
+async def _gcode(script: str, wait: float = 120) -> str | None:
+    """Send G-code once; None if it was sent but hadn't finished within `wait` seconds."""
+    if not HOST:
+        raise RuntimeError(NO_HOST)
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(15, read=wait)) as c:
+            r = await c.post(BASE + "/printer/gcode/script", params={"script": script})
+    except httpx.ReadTimeout:
+        # important: Moonraker answers only when Klipper finishes the script; a read timeout
+        # means it was delivered and is still running (RESUME reheats and purges for minutes).
+        return None
+    except httpx.HTTPError as e:
+        raise RuntimeError(f"printer unreachable ({type(e).__name__}): {e}") from e
+    if r.is_error:
+        raise RuntimeError(f"printer refused: {_error_text(r)}")
     return r.json().get("result", "ok")
+
+
+async def _send(script: str, wait: float) -> str:
+    """Send a control command and report the printer's state, noting when it is still running."""
+    done = await _gcode(script, wait)
+    return ("" if done is not None else f"{script}: {STILL_RUNNING}\n") + _format(await _state())
 
 
 async def _metadata(filename: str) -> dict:
@@ -342,22 +380,22 @@ async def move_bed(z: float) -> str:
         return "refused: Z not homed (home first with gcode('G28'))"
     if not 0 <= z <= 250:
         return "refused: z must be 0–250"
-    await _gcode(f"G90\nG1 Z{z:g} F600")
+    if await _gcode(f"G90\nG1 Z{z:g} F600") is None:
+        return f"moving bed to Z{z:g}: {STILL_RUNNING}"
     return f"moved bed to Z{z:g}"
 
 
 @mcp.tool()
 async def pause() -> str:
     """Pause the running print."""
-    await _gcode("PAUSE")
-    return _format(await _state())
+    return await _send("PAUSE", 20)
 
 
 @mcp.tool()
 async def resume() -> str:
-    """Resume a paused print (e.g. after inserting a blade/magnet at a planned pause)."""
-    await _gcode("RESUME")
-    return _format(await _state())
+    """Resume a paused print (e.g. after inserting a blade/magnet at a planned pause).
+    The K2 reheats and purges first, so this usually returns before printing restarts."""
+    return await _send("RESUME", 20)
 
 
 @mcp.tool()
@@ -365,8 +403,7 @@ async def cancel(confirm: bool = False) -> str:
     """Cancel the print. Requires confirm=True; only after the user explicitly asks."""
     if not confirm:
         return "not cancelled: pass confirm=True once the user has asked to cancel"
-    await _gcode("CANCEL_PRINT")
-    return _format(await _state())
+    return await _send("CANCEL_PRINT", 20)
 
 
 @mcp.tool()
@@ -375,7 +412,8 @@ async def gcode(script: str) -> str:
     up = script.upper()
     if any(b in up for b in BLOCKED_GCODE):
         return f"refused: contains one of {BLOCKED_GCODE}"
-    return f"result: {await _gcode(script)}"
+    result = await _gcode(script)
+    return f"result: {result}" if result is not None else STILL_RUNNING
 
 
 @mcp.tool()
