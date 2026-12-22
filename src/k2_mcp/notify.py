@@ -10,13 +10,15 @@ import httpx
 ALERTS = {
     "print error": (5, "rotating_light"),
     "printer error": (5, "rotating_light"),
-    "filament sensor": (5, "warning"),
     "lost contact": (5, "warning"),
     "klipper down": (5, "rotating_light"),
     "print paused": (4, "pause_button"),
     "print cancelled": (3, "x"),
     "print complete": (3, "white_check_mark"),
     "first layer done": (2, "ok"),
+    # note: the K2 toolhead sensor flickers mid-print; a real runout pauses the print, which
+    # already sends a high alert with a snapshot.
+    "filament sensor": (2, "warning"),
 }
 
 

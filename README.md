@@ -68,10 +68,10 @@ uv run k2-watch --until done
 
 | Event | Priority |
 |---|---|
-| print error, printer error, filament runout, heater off target, lost contact, Klipper down | urgent, with a camera snapshot |
-| print paused | high, with a camera snapshot |
+| print error, printer error, heater off target, lost contact, Klipper down | urgent, with a camera snapshot |
+| print paused (including a filament runout) | high, with a camera snapshot |
 | print complete, print cancelled | default |
-| first layer done | low |
+| first layer done, filament sensor change | low |
 
 For a self-hosted ntfy server with access control, set `K2_NTFY_TOKEN` to an access token.
 
