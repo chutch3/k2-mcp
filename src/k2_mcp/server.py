@@ -316,7 +316,7 @@ async def download_timelapse(video_id: str = "latest") -> str:
 
 @mcp.tool()
 async def heat(bed: float | None = None, nozzle: float | None = None) -> str:
-    """Set bed and/or nozzle target °C (0 = off). Doesn't wait; use wait(until='bed_soaked')."""
+    """Set bed and/or nozzle target °C (0 = off). Doesn't wait; use wait(until='hot' or 'bed_soaked')."""
     cmds = []
     if bed is not None:
         if not 0 <= bed <= MAX_BED:
@@ -380,7 +380,9 @@ async def gcode(script: str) -> str:
 
 @mcp.tool()
 async def wait(until: str = "change", timeout_min: float = 20, soak_min: float = 15) -> str:
-    """Block until an event, then return status. until: bed_soaked | first_layer | paused | done | change.
+    """Block until an event, then return status.
+    until: hot | bed_soaked | first_layer | paused | done | change.
+    hot = every heater with a target (nozzle, bed) is within 1 °C of it.
     Always returns early if the print errors, pauses, is cancelled or finishes. Max 55 min per call."""
     deadline = time.monotonic() + min(timeout_min, 55) * 60
     start = await _state()
@@ -427,9 +429,16 @@ async def wait(until: str = "change", timeout_min: float = 20, soak_min: float =
                     why = f"bed held {bed['target']:.0f}°C for {soak_min:g} min"
             if state == "printing":
                 why = "print started"
+        elif until == "hot":
+            heaters = {"nozzle": s["extruder"], "bed": s["heater_bed"]}
+            on = {k: h for k, h in heaters.items() if h["target"] > 0}
+            if not on:
+                why = "no heater has a target"
+            elif all(h["temperature"] >= h["target"] - 1 for h in on.values()):
+                why = " and ".join(f"{k} at {h['target']:.0f}°C" for k, h in on.items())
         if why:
             return f"{why} ({time.strftime('%H:%M')})\n" + _format(st)
-        await asyncio.sleep(30)
+        await asyncio.sleep(5 if until == "hot" else 30)
     return f"timeout, still waiting for {until} ({time.strftime('%H:%M')})\n" + _format(await _state())
 
 
