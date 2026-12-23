@@ -27,6 +27,16 @@ KNOWN_CODES = {
     "Usually a cold bed drifting while it heats, or a blob on the nozzle. "
     "Fix: preheat the bed ~15 min (heat bed=60 + wait until=bed_soaked), "
     "clean the nozzle tip and the bed centre.",
+    "key528": "Printing without extruding: the extruder is turning but filament isn't moving. "
+    "Usually spool drag or a tangle (pull some slack), wet or brittle filament, or a partial clog. "
+    "The print pauses; resume once filament feeds freely.",
+    "key784": "Extruder motor overcurrent: the extruder gears are stalled, almost always a jam "
+    "(filament wrapped round the gears, common with TPU). Clear the extruder, then power-cycle "
+    "to clear the latched error.",
+    "key845": "Nozzle blocked: filament can't get through the nozzle. Heat it (PLA 240-260 °C) and "
+    "push filament through by hand; stop if it clicks. A cold pull clears stubborn clogs.",
+    "key846": "The CFS is feeding slower than the extruder pulls (empty printing): a tangled or "
+    "stuck spool, a kinked tube, or the CFS feeder slipping. Check the spool turns freely.",
 }
 
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -634,17 +644,21 @@ async def history(limit: int = 5) -> str:
 
 
 @mcp.tool()
-async def diagnose(lines: int = 15) -> str:
-    """Recent errors/warnings from the console and klippy.log, with known K2 error codes explained."""
+async def diagnose(lines: int = 15, since_min: float = 0) -> str:
+    """Recent errors/warnings from the console (with times) and klippy.log, known K2 codes explained.
+    since_min limits the console to the last N minutes, e.g. 10 for "errors in the last 10 minutes"."""
     out = []
     try:
-        r = await _req("GET", "/server/gcode_store", params={"count": 200})
+        r = await _req("GET", "/server/gcode_store", params={"count": 1000})
+        cutoff = time.time() - since_min * 60 if since_min > 0 else 0
         msgs = [
-            m["message"]
+            f"{time.strftime('%H:%M:%S', time.localtime(m['time']))} {m['message'].strip()}"
             for m in r.json()["result"]["gcode_store"]
-            if m["message"].startswith("!!") or re.search(r"key\d{3}", m["message"])
+            if m.get("time", 0) >= cutoff
+            and (m["message"].startswith("!!") or re.search(r"key\d{3}", m["message"]))
         ]
-        out.append("console:\n" + "\n".join(msgs[-lines:]) if msgs else "console: no errors")
+        span = f" in the last {since_min:g} min" if cutoff else ""
+        out.append(f"console{span}:\n" + "\n".join(msgs[-lines:]) if msgs else f"console: no errors{span}")
     except RuntimeError as e:
         out.append(f"console: {e}")
     try:
@@ -656,7 +670,9 @@ async def diagnose(lines: int = 15) -> str:
             and not any(n in line for n in LOG_NOISE)
         ]
         out.append(
-            "klippy.log:\n" + "\n".join(b[:200] for b in bad[-lines:]) if bad else "klippy.log: nothing"
+            "klippy.log (latest, not filtered by time):\n" + "\n".join(b[:200] for b in bad[-lines:])
+            if bad
+            else "klippy.log: nothing"
         )
     except RuntimeError as e:
         out.append(f"klippy.log: {e}")
