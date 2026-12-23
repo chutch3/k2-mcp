@@ -104,6 +104,21 @@ async def _send(script: str, wait: float) -> str:
     return ("" if done is not None else f"{script}: {STILL_RUNNING}\n") + _format(await _state())
 
 
+BUSY = (
+    "refused: the printer is busy running commands while no print is active, most likely a "
+    "touchscreen routine (Load, Unload, Flush). Wait for it to finish before sending anything."
+)
+
+
+def _busy(st: dict) -> bool:
+    """True while Klipper runs commands outside a print, e.g. a touchscreen Load or Flush."""
+    # important: a screen Load/Flush shows up only as idle_timeout 'Printing' with print_stats
+    # idle; commands sent then fight the routine (heating, extruding into its purge).
+    return st["ps"]["state"] not in ("printing", "paused") and (
+        st["s"].get("idle_timeout", {}).get("state") == "Printing"
+    )
+
+
 async def _metadata(filename: str) -> dict:
     if not filename:
         return {}
@@ -366,6 +381,8 @@ async def heat(bed: float | None = None, nozzle: float | None = None) -> str:
         cmds.append(f"M104 S{nozzle:g}")
     if not cmds:
         return "nothing to do"
+    if (bed or nozzle) and _busy(await _state()):
+        return BUSY
     await _gcode("\n".join(cmds))
     return "set: " + ", ".join(cmds) + "\n" + _format(await _state())
 
@@ -376,6 +393,8 @@ async def move_bed(z: float) -> str:
     st = await _state()
     if st["ps"]["state"] in ("printing", "paused"):
         return "refused: a print is active"
+    if _busy(st):
+        return BUSY
     if "z" not in st["s"]["toolhead"].get("homed_axes", ""):
         return "refused: Z not homed (home first with gcode('G28'))"
     if not 0 <= z <= 250:
@@ -383,6 +402,95 @@ async def move_bed(z: float) -> str:
     if await _gcode(f"G90\nG1 Z{z:g} F600") is None:
         return f"moving bed to Z{z:g}: {STILL_RUNNING}"
     return f"moved bed to Z{z:g}"
+
+
+SPOTS = {
+    "front-left": ("min", "min"),
+    "front": ("mid", "min"),
+    "front-right": ("max", "min"),
+    "left": ("min", None),
+    "center": ("mid", "mid"),
+    "right": ("max", None),
+    "back-left": ("min", "max"),
+    "back": ("mid", "max"),
+    "back-right": ("max", "max"),
+}
+EDGE_MM = 5
+
+
+def _spot(where: str | None, lo: float, hi: float, now: float) -> float:
+    return {
+        "min": lo + EDGE_MM,
+        "mid": (lo + hi) / 2,
+        "max": hi - EDGE_MM,
+        None: now,
+    }[where]
+
+
+@mcp.tool()
+async def move(spot: str = "", x: float | None = None, y: float | None = None) -> str:
+    """Move the toolhead when no print is running, e.g. to reach the hotend or clear a jam.
+    spot: front-left | front | front-right | left | center | right | back-left | back | back-right
+    (front = towards the door). Or give absolute x and/or y mm. Needs X and Y homed."""
+    st = await _state()
+    if st["ps"]["state"] == "printing":
+        return "refused: a print is running (pause it first)"
+    if _busy(st):
+        return BUSY
+    th = st["s"]["toolhead"]
+    if not {"x", "y"} <= set(th.get("homed_axes", "")):
+        return "refused: X and Y not homed (home first with gcode('G28 X Y'))"
+    (x0, y0), (x1, y1) = th["axis_minimum"][:2], th["axis_maximum"][:2]
+    pos = th["position"]
+    if spot:
+        if spot not in SPOTS:
+            return f"refused: unknown spot {spot!r}; use one of {', '.join(SPOTS)}"
+        sx, sy = SPOTS[spot]
+        x, y = _spot(sx, x0, x1, pos[0]), _spot(sy, y0, y1, pos[1])
+    if x is None and y is None:
+        return "nothing to do: give a spot or x/y"
+    x = pos[0] if x is None else x
+    y = pos[1] if y is None else y
+    if not (x0 <= x <= x1 and y0 <= y <= y1):
+        return f"refused: ({x:g}, {y:g}) is outside X {x0:g}–{x1:g}, Y {y0:g}–{y1:g}"
+    if await _gcode(f"G90\nG1 X{x:.1f} Y{y:.1f} F3000\nM400", 60) is None:
+        return f"moving to X{x:.1f} Y{y:.1f}: {STILL_RUNNING}"
+    return f"toolhead at X{x:.1f} Y{y:.1f}"
+
+
+MAX_EXTRUDE_MM, MAX_EXTRUDE_SPEED = 100, 5
+
+
+@mcp.tool()
+async def extrude(mm: float, speed: float = 1) -> str:
+    """Push filament through a hot nozzle (negative mm retracts), e.g. to purge or clear a clog.
+    Only when no print or screen routine is running and the nozzle is at its target.
+    speed in mm/s (default 1, max 5). Stop at once if the user hears clicking: the nozzle is blocked."""
+    if not 0 < abs(mm) <= MAX_EXTRUDE_MM:
+        return f"refused: mm must be non-zero and between -{MAX_EXTRUDE_MM} and {MAX_EXTRUDE_MM}"
+    if not 0 < speed <= MAX_EXTRUDE_SPEED:
+        return f"refused: speed must be above 0 and at most {MAX_EXTRUDE_SPEED} mm/s"
+    st = await _state()
+    if st["ps"]["state"] == "printing":
+        return "refused: a print is running"
+    if _busy(st):
+        return BUSY
+    ex = st["s"]["extruder"]
+    if ex["target"] <= 0:
+        return "refused: no nozzle target; heat it first (heat(nozzle=...) then wait(until='hot'))"
+    if ex["temperature"] < ex["target"] - 5 or not ex.get("can_extrude", True):
+        return (
+            f"refused: nozzle at {ex['temperature']:.0f}°C, still heating to {ex['target']:.0f}°C "
+            "(wait(until='hot'))"
+        )
+    script = (
+        f"SAVE_GCODE_STATE NAME=k2mcp_extrude\nM83\nG1 E{mm:g} F{speed * 60:g}\nM400\n"
+        "RESTORE_GCODE_STATE NAME=k2mcp_extrude"
+    )
+    verb = "extruded" if mm > 0 else "retracted"
+    if await _gcode(script, abs(mm) / speed + 30) is None:
+        return f"{verb} {abs(mm):g} mm: {STILL_RUNNING}"
+    return f"{verb} {abs(mm):g} mm at {speed:g} mm/s, nozzle {ex['temperature']:.0f}°C"
 
 
 @mcp.tool()
@@ -408,7 +516,8 @@ async def cancel(confirm: bool = False) -> str:
 
 @mcp.tool()
 async def gcode(script: str) -> str:
-    """Run raw G-code / Klipper commands (newline-separated). Config-changing commands are blocked."""
+    """Run raw G-code / Klipper commands (newline-separated). Config-changing commands are blocked.
+    Prefer move, extrude, heat and move_bed: they check the printer is idle and in range."""
     up = script.upper()
     if any(b in up for b in BLOCKED_GCODE):
         return f"refused: contains one of {BLOCKED_GCODE}"
