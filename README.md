@@ -34,12 +34,15 @@ to localhost only. The `snapshot` tool starts the bridge when it's needed.
 | `status` | state, file, progress, layer (from the printer), time left, temperatures, CFS slot colours, error flags |
 | `wait` | block until `hot` (heaters at target), `bed_soaked`, `first_layer`, `paused`, `done` or any change; returns early on errors |
 | `heat`, `move_bed` | set bed/nozzle targets (bounded); move the bed when idle |
+| `move`, `extrude` | move the toolhead to a named spot or X/Y within the axis limits; push or retract filament through a hot nozzle |
 | `pause`, `resume`, `cancel` | job control (`cancel` needs `confirm=True`) |
 | `snapshot`, `light` | camera frame (optional zoom/crop); chamber light |
 | `timelapses`, `download_timelapse` | list and download the printer's own timelapse videos |
 | `files`, `upload`, `history` | G-code on the printer, upload (optionally start), past jobs |
 | `diagnose` | recent errors from the console and `klippy.log`, with known K2 codes explained |
 | `gcode` | raw G-code, with config-changing commands blocked |
+
+`heat`, `move_bed`, `move` and `extrude` refuse while the printer is busy outside a print, which is what a touchscreen Load, Unload or Flush looks like, so they never fight a routine started on the screen.
 
 ## Command-line tools
 
