@@ -55,6 +55,26 @@ uv run k2-snap --live                        # live video in the browser
 `k2-watch` subscribes to Moonraker's websocket, so events arrive as they happen. It's
 designed to run as a background task an agent can react to.
 
+### Phone alerts (optional)
+
+`k2-watch` can push events to your phone through [ntfy](https://ntfy.sh). Install the ntfy
+app, subscribe to a long random topic name (on the public server the name is the only
+protection), and pass the topic URL:
+
+```sh
+export K2_NTFY=https://ntfy.sh/k2-some-long-random-name
+uv run k2-watch --until done
+```
+
+| Event | Priority |
+|---|---|
+| print error, printer error, heater off target, lost contact, Klipper down | urgent, with a camera snapshot |
+| print paused (including a filament runout) | high, with a camera snapshot |
+| print complete, print cancelled | default |
+| first layer done, filament sensor change | low |
+
+For a self-hosted ntfy server with access control, set `K2_NTFY_TOKEN` to an access token.
+
 ## Development
 
 ```sh
