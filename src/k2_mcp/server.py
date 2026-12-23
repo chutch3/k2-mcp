@@ -157,17 +157,19 @@ def _busy(st: dict) -> bool:
 
 
 async def _idle_state() -> tuple[dict, str | None]:
-    """Printer state plus a refusal if it stays busy with commands that aren't ours.
-    Call with _lock held, so our own commands have already returned."""
+    """Print, toolhead and extruder state plus a refusal if the printer stays busy with commands
+    that aren't ours. Call with _lock held, so our own commands have already returned."""
     global _running
-    st = await _state()
     # important: the busy flag lingers a moment after a command returns; recheck briefly so a call
     # sent straight after another isn't refused, while a real screen routine (much longer) still is.
-    for _ in range(int(SETTLE_S / SETTLE_STEP_S)):
-        if not _busy(st):
+    # One small query per check: a full _state() listens to the Creality socket for 2 s.
+    end = time.monotonic() + SETTLE_S
+    while True:
+        q = await _query("print_stats", "idle_timeout", "toolhead", "extruder")
+        st = {"ps": q["print_stats"], "s": q}
+        if not _busy(st) or time.monotonic() >= end:
             break
         await asyncio.sleep(SETTLE_STEP_S)
-        st = await _state()
     if not _busy(st):
         _running = None
         return st, None
