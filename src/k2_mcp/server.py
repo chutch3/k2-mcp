@@ -766,17 +766,19 @@ async def alerts(action: str = "status", keep_awake: bool = True) -> str:
     watch = [sys.executable, "-m", "k2_mcp.watch", "--until", "done", "--wait-start"]
     cmd = (_awake_prefix() if keep_awake else []) + watch
     with ALERTS_LOG.open("w") as log:
-        # important: own session so it survives this MCP server exiting, and off can kill the
-        # whole group (the inhibitor wrapper and the watcher under it).
-        proc = await asyncio.create_subprocess_exec(
-            *cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
+        # important: a plain Popen in its own session, not asyncio's subprocess: asyncio kills
+        # its children when the event loop closes, and alerts must outlive this MCP server.
+        proc = await asyncio.to_thread(
+            subprocess.Popen,
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
         )
     ALERTS_PID.write_text(str(proc.pid))
-    try:
-        await asyncio.wait_for(proc.wait(), 3)
-    except TimeoutError:
-        pass
-    else:
+    await asyncio.sleep(3)
+    if proc.poll() is not None:
         ALERTS_PID.unlink(missing_ok=True)
         return f"alerts failed to start (exit {proc.returncode}):\n{_alerts_tail()}"
     awake = " and keeping this computer awake" if keep_awake and cmd[0] != sys.executable else ""
