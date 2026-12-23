@@ -467,7 +467,7 @@ async def extrude(mm: float, speed: float = 1) -> str:
     Only when no print or screen routine is running and the nozzle is at its target.
     speed in mm/s (default 1, max 5). Stop at once if the user hears clicking: the nozzle is blocked."""
     if not 0 < abs(mm) <= MAX_EXTRUDE_MM:
-        return f"refused: mm must be between -{MAX_EXTRUDE_MM} and {MAX_EXTRUDE_MM}, not 0"
+        return f"refused: mm must be non-zero and between -{MAX_EXTRUDE_MM} and {MAX_EXTRUDE_MM}"
     if not 0 < speed <= MAX_EXTRUDE_SPEED:
         return f"refused: speed must be above 0 and at most {MAX_EXTRUDE_SPEED} mm/s"
     st = await _state()
