@@ -75,6 +75,14 @@ uv run k2-watch --until done
 
 For a self-hosted ntfy server with access control, set `K2_NTFY_TOKEN` to an access token.
 
+From an agent, set `K2_NTFY` in the MCP server's environment and use the tools instead:
+
+- `alerts("on")` starts `k2-watch` in the background for the current or next print. It
+  outlives the agent session, stops when the print ends, and (on Linux, `keep_awake=True`)
+  keeps the computer from sleeping until then. `alerts("status")` shows the latest events,
+  `alerts("off")` stops it.
+- `notify(message, priority=3, photo=False)` sends a one-off notification, e.g. a test.
+
 ## Development
 
 ```sh
