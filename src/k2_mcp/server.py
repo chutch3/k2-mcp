@@ -6,7 +6,10 @@ import io
 import logging
 import os
 import re
+import shutil
+import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -15,6 +18,7 @@ from mcp.server.mcpserver import Image, MCPServer
 
 from k2_mcp.creality import CREALITY_ERRORS, creality, creality_set
 from k2_mcp.gcodefile import layer_offset
+from k2_mcp.notify import Ntfy
 
 HOST = os.environ.get("K2_HOST", "").strip()
 BASE = f"http://{HOST}:7125"
@@ -681,6 +685,102 @@ async def diagnose(lines: int = 15, since_min: float = 0) -> str:
         if code in text:
             text += f"\n\n{code}: {why}"
     return text
+
+
+NO_NTFY = "phone alerts aren't set up: set K2_NTFY to your ntfy topic URL in the MCP server's environment"
+STATE_DIR = Path(os.environ.get("K2_STATE_DIR", "~/.cache/k2-mcp")).expanduser()
+ALERTS_PID, ALERTS_LOG = STATE_DIR / "alerts.pid", STATE_DIR / "alerts.log"
+
+
+@mcp.tool()
+async def notify(message: str, title: str = "K2", priority: int = 3, photo: bool = False) -> str:
+    """Send a phone notification through ntfy (K2_NTFY), e.g. a test or a heads-up for the user.
+    priority 1-5 (5 = urgent, rings through Do Not Disturb); photo attaches a camera frame."""
+    if not 1 <= priority <= 5:
+        return "refused: priority must be 1-5"
+    n = Ntfy.from_env(None)
+    if not n:
+        return NO_NTFY
+    err = await n.send(title, message, priority, "printer", photo)
+    return f"not sent: {err}" if err else f"sent (priority {priority}{', with photo' if photo else ''})"
+
+
+def _alerts_pid() -> int | None:
+    """PID of the running alert watcher, or None (also when the PID file is stale)."""
+    try:
+        pid = int(ALERTS_PID.read_text())
+        os.kill(pid, 0)
+    except (OSError, ValueError):
+        return None
+    cmdline = Path(f"/proc/{pid}/cmdline")
+    # important: PIDs get reused; on Linux make sure it is still our watcher before trusting it
+    if cmdline.exists() and b"k2_mcp.watch" not in cmdline.read_bytes():
+        return None
+    return pid
+
+
+def _alerts_tail(n: int = 5) -> str:
+    try:
+        lines = ALERTS_LOG.read_text(errors="replace").splitlines()
+    except OSError:
+        return ""
+    return "\n".join(lines[-n:])
+
+
+def _awake_prefix() -> list[str]:
+    """Commands that keep this computer from sleeping while they run (Linux only for now)."""
+    if not shutil.which("systemd-inhibit"):
+        return []
+    cmd = ["systemd-inhibit", "--what=sleep:idle", "--who=k2-mcp", "--why=K2 print alerts", "--mode=block"]
+    # note: GNOME's own auto-suspend also needs a session inhibitor, which needs the session bus
+    if shutil.which("gnome-session-inhibit") and os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+        cmd += ["gnome-session-inhibit", "--inhibit", "suspend:idle", "--reason", "K2 print alerts"]
+    return cmd
+
+
+@mcp.tool()
+async def alerts(action: str = "status", keep_awake: bool = True) -> str:
+    """Phone alerts for the current or next print: on | off | status.
+    on starts a background watcher that pushes errors, pauses and completion to ntfy (K2_NTFY)
+    and stops by itself when the print ends; it outlives this session. keep_awake also stops this
+    computer sleeping until then (Linux)."""
+    pid = _alerts_pid()
+    if action == "status":
+        state = f"alerts on (pid {pid})" if pid else "alerts off"
+        tail = _alerts_tail()
+        return state + (f"\nlast events:\n{tail}" if tail else "")
+    if action == "off":
+        if not pid:
+            return "alerts were already off"
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(pid, signal.SIGTERM)
+        ALERTS_PID.unlink(missing_ok=True)
+        return "alerts off"
+    if action != "on":
+        return "refused: action must be on, off or status"
+    if pid:
+        return f"alerts already on (pid {pid})\n{_alerts_tail()}"
+    if not os.environ.get("K2_NTFY", "").strip():
+        return NO_NTFY
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    watch = [sys.executable, "-m", "k2_mcp.watch", "--until", "done", "--wait-start"]
+    cmd = (_awake_prefix() if keep_awake else []) + watch
+    with ALERTS_LOG.open("w") as log:
+        # important: own session so it survives this MCP server exiting, and off can kill the
+        # whole group (the inhibitor wrapper and the watcher under it).
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
+        )
+    ALERTS_PID.write_text(str(proc.pid))
+    try:
+        await asyncio.wait_for(proc.wait(), 3)
+    except TimeoutError:
+        pass
+    else:
+        ALERTS_PID.unlink(missing_ok=True)
+        return f"alerts failed to start (exit {proc.returncode}):\n{_alerts_tail()}"
+    awake = " and keeping this computer awake" if keep_awake and cmd[0] != sys.executable else ""
+    return f"alerts on (pid {proc.pid}){awake} until the print ends\n{_alerts_tail()}"
 
 
 def main() -> None:

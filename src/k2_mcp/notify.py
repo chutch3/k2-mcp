@@ -55,8 +55,15 @@ class Ntfy:
         task.add_done_callback(self.pending.discard)
 
     async def _send(self, event: str, detail: str, priority: int, tag: str) -> None:
-        params = {"title": f"K2: {event}", "message": detail or event, "priority": priority, "tags": tag}
-        image = await self._snapshot() if priority >= self.snapshot_min else None
+        err = await self.send(f"K2: {event}", detail or event, priority, tag, priority >= self.snapshot_min)
+        if err:
+            # note: stderr, so a failed alert never shows up as a printer event on stdout
+            print(f"ntfy: could not send '{event}': {err}", file=sys.stderr, flush=True)
+
+    async def send(self, title: str, message: str, priority: int, tag: str, photo: bool) -> str | None:
+        """Publish one notification, with a camera frame when photo is set; the error text or None."""
+        params = {"title": title, "message": message, "priority": priority, "tags": tag}
+        image = await self._snapshot() if photo else None
         try:
             async with httpx.AsyncClient(timeout=30, headers=self.headers) as c:
                 if image:
@@ -66,8 +73,8 @@ class Ntfy:
                     r = await c.post(self.url, params=params)
             r.raise_for_status()
         except httpx.HTTPError as e:
-            # note: stderr, so a failed alert never shows up as a printer event on stdout
-            print(f"ntfy: could not send '{event}': {e}", file=sys.stderr, flush=True)
+            return str(e) or type(e).__name__
+        return None
 
     async def _snapshot(self) -> bytes | None:
         """Best-effort camera frame; alerts go out without one if the camera is unavailable."""
