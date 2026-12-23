@@ -6,6 +6,7 @@ import io
 import logging
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -690,6 +691,7 @@ async def diagnose(lines: int = 15, since_min: float = 0) -> str:
 NO_NTFY = "phone alerts aren't set up: set K2_NTFY to your ntfy topic URL in the MCP server's environment"
 STATE_DIR = Path(os.environ.get("K2_STATE_DIR", "~/.cache/k2-mcp")).expanduser()
 ALERTS_PID, ALERTS_LOG = STATE_DIR / "alerts.pid", STATE_DIR / "alerts.log"
+ALERT_END = "print (complete|error|cancelled|paused)|printer error|lost contact|klipper down|off target"
 
 
 @mcp.tool()
@@ -743,7 +745,8 @@ async def alerts(action: str = "status", keep_awake: bool = True) -> str:
     """Phone alerts for the current or next print: on | off | status.
     on starts a background watcher that pushes errors, pauses and completion to ntfy (K2_NTFY)
     and stops by itself when the print ends; it outlives this session. keep_awake also stops this
-    computer sleeping until then (Linux)."""
+    computer sleeping until then (Linux). The watcher only notifies the phone: to hear about the
+    print yourself, follow the log it reports (or call wait)."""
     pid = _alerts_pid()
     if action == "status":
         state = f"alerts on (pid {pid})" if pid else "alerts off"
@@ -759,7 +762,7 @@ async def alerts(action: str = "status", keep_awake: bool = True) -> str:
     if action != "on":
         return "refused: action must be on, off or status"
     if pid:
-        return f"alerts already on (pid {pid})\n{_alerts_tail()}"
+        return f"alerts already on (pid {pid}); events are logged to {ALERTS_LOG}\n{_alerts_tail()}"
     if not os.environ.get("K2_NTFY", "").strip():
         return NO_NTFY
     STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -782,7 +785,13 @@ async def alerts(action: str = "status", keep_awake: bool = True) -> str:
         ALERTS_PID.unlink(missing_ok=True)
         return f"alerts failed to start (exit {proc.returncode}):\n{_alerts_tail()}"
     awake = " and keeping this computer awake" if keep_awake and cmd[0] != sys.executable else ""
-    return f"alerts on (pid {proc.pid}){awake} until the print ends\n{_alerts_tail()}"
+    # important: an MCP server can't wake the agent, so tell it how to follow the print itself
+    log = shlex.quote(str(ALERTS_LOG))
+    return (
+        f"alerts on (pid {proc.pid}){awake} until the print ends\n{_alerts_tail()}\n"
+        f"These go to the phone only. To be told yourself, run in the background: "
+        f"until grep -qE {shlex.quote(ALERT_END)} {log}; do sleep 60; done; tail -4 {log}"
+    )
 
 
 def main() -> None:
