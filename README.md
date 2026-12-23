@@ -39,6 +39,7 @@ to localhost only. The `snapshot` tool starts the bridge when it's needed.
 | `snapshot`, `light` | camera frame (optional zoom/crop); chamber light |
 | `timelapses`, `download_timelapse` | list and download the printer's own timelapse videos |
 | `files`, `upload`, `history` | G-code on the printer, upload (optionally start), past jobs |
+| `check_gcode` | read a local sliced file before printing: time, filament per CFS slot and temperatures, brim/supports/z-hop, each part's base, height and brim, with warnings |
 | `diagnose` | recent errors from the console (timestamped, optionally only the last N minutes) and `klippy.log`, with known K2 codes explained |
 | `gcode` | raw G-code, with config-changing commands blocked |
 

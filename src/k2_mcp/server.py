@@ -18,6 +18,7 @@ import httpx
 from mcp.server.mcpserver import Image, MCPServer
 
 from k2_mcp.creality import CREALITY_ERRORS, creality, creality_set
+from k2_mcp.gcodecheck import check
 from k2_mcp.gcodefile import layer_offset
 from k2_mcp.notify import Ntfy
 
@@ -632,6 +633,18 @@ async def upload(path: str, start: bool = False) -> str:
         )
     res = r.json()
     return f"uploaded {res.get('item', {}).get('path', p.name)}; started={res.get('print_started', False)}"
+
+
+@mcp.tool()
+async def check_gcode(path: str) -> str:
+    """Check a sliced .gcode file before printing it (read-only, local file).
+    Reports time, filament per CFS slot with temperatures, bed type, brim, supports, z-hop,
+    whether it starts with a tool change, and each part's base, height and brim, with warnings
+    such as a tall narrow part without enough brim."""
+    p = Path(path).expanduser()
+    if p.suffix != ".gcode" or not p.is_file():
+        return f"refused: {p} is not an existing .gcode file"
+    return await asyncio.to_thread(check, p)
 
 
 @mcp.tool()
