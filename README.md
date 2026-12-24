@@ -36,7 +36,7 @@ to localhost only. The `snapshot` tool starts the bridge when it's needed.
 | `heat`, `move_bed` | set bed/nozzle targets (bounded); move the bed when idle |
 | `move`, `extrude` | move the toolhead to a named spot or X/Y within the axis limits; push or retract filament through a hot nozzle |
 | `pause`, `resume`, `cancel` | job control (`cancel` needs `confirm=True`) |
-| `snapshot`, `light` | camera frame (optional zoom/crop); chamber light |
+| `snapshot`, `light` | camera frame (optional zoom/crop; `inspect=True` brings the bed up into view after a print, see below); chamber light |
 | `timelapses`, `download_timelapse` | list and download the printer's own timelapse videos |
 | `files`, `upload`, `history` | G-code on the printer, upload (optionally start), past jobs |
 | `check_gcode` | read a local sliced file before printing: time, filament per CFS slot and temperatures, the settings that change part size (flow, fan, hole/contour/elephant-foot compensation, shrinkage), brim/supports/z-hop, each part's base, height and brim, with warnings, including a filament that doesn't match its calibration; with `project=` the `.3mf` it came from, also the settings made on single parts and the presets the project stores |
@@ -47,6 +47,13 @@ to localhost only. The `snapshot` tool starts the bridge when it's needed.
 | `gcode` | raw G-code, with config-changing commands blocked |
 
 `heat`, `move_bed`, `move` and `extrude` refuse while the printer is busy outside a print, which is what a touchscreen Load, Unload or Flush looks like, so they never fight a routine started on the screen. Commands from this server run one at a time: calls made together queue in order instead of refusing each other, and turning heaters off or cancelling always goes through.
+
+`snapshot(inspect=True)` is for looking at a finished print, which the K2 leaves on a lowered
+bed. It raises the bed to the last print's height plus 15 mm below the nozzle (never nearer than
+50 mm), takes the shot and moves the bed back. It only moves when the printer is idle with Z
+homed, and refuses when the last print's height is unknown or the bed is already about that
+close. It assumes the last print is what is on the bed, so don't use it after putting something
+taller there.
 
 ### Calibration record
 
