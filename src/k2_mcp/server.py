@@ -13,15 +13,18 @@ import signal
 import subprocess
 import sys
 import time
+import zipfile
 from pathlib import Path
+from xml.etree import ElementTree
 
 import httpx
 from mcp.server.mcpserver import Image, MCPServer
 
 from k2_mcp import calibration as calib
-from k2_mcp import config
+from k2_mcp import calmath, config, projectfile
 from k2_mcp.creality import CREALITY_ERRORS, creality, creality_set
 from k2_mcp.gcodecheck import check, parents, settings, used_slots
+from k2_mcp.gcodefeatures import features
 from k2_mcp.gcodefile import layer_offset
 from k2_mcp.notify import Ntfy
 
@@ -699,21 +702,61 @@ def _gcode_path(path: str) -> Path | str:
 
 
 @mcp.tool()
-async def check_gcode(path: str) -> str:
+async def check_gcode(path: str, project: str = "") -> str:
     """Check a sliced .gcode file before printing it (read-only, local file).
     Reports time, filament per CFS slot with temperatures and the settings that change part size
     (flow ratio, fan, hole/contour/elephant-foot compensation, shrinkage), bed type, brim, supports,
     z-hop, whether it starts with a tool change, and each part's base, height and brim. Warns about
     e.g. a tall narrow part without enough brim, and a filament whose settings differ from its
-    calibration (see calibration) or that was never calibrated."""
+    calibration (see calibration) or that was never calibrated.
+    project= the .3mf it was sliced from also lists settings made on single parts (which the G-code
+    doesn't hold, e.g. a model's required hole compensation) and the presets the project stores."""
     p = _gcode_path(path)
     if isinstance(p, str):
         return p
     try:
-        records = calib.load()
+        records: dict | None = calib.load()
+        note = ""
     except RuntimeError as e:
-        return await asyncio.to_thread(check, p) + f"\n(calibration not checked: {e})"
-    return await asyncio.to_thread(check, p, records)
+        records, note = None, f"\n(calibration not checked: {e})"
+    out = await asyncio.to_thread(check, p, records)
+    if project:
+        proj = Path(project).expanduser()
+        if proj.suffix != ".3mf" or not proj.is_file():
+            return out + f"\nproject not read: {proj} is not an existing .3mf file" + note
+        try:
+            out += "\n" + await asyncio.to_thread(projectfile.describe, proj, records)
+        except (OSError, ValueError, zipfile.BadZipFile, ElementTree.ParseError) as e:
+            out += f"\nproject not read: {e}"
+    return out + note
+
+
+@mcp.tool()
+async def measure_gcode(path: str, z: float | None = None, part: str = "") -> str:
+    """Sizes a sliced .gcode file will print at one height (read-only, local file): each part's
+    outside there and over its whole height, and its holes (round diameter, hex across flats, or
+    width × length), as designed after the slicer's compensation. Use it to compare with caliper
+    readings, to see what a test print's holes are, or to confirm a compensation change took.
+    z in mm (default half the height); part filters by name."""
+    p = _gcode_path(path)
+    if isinstance(p, str):
+        return p
+    return await asyncio.to_thread(features, p, z, part)
+
+
+@mcp.tool()
+async def calibration_math(test: str, current: float = 0.0, result: float = 0.0) -> str:
+    """Work out a setting from an OrcaSlicer calibration print, and say what its labels mean.
+    test=flow_pass1 | flow_pass2: current = the flow ratio the pass was sliced with, result = the
+    best square's number (e.g. -5). test=tolerance: result = the smallest label the 6 mm hex key
+    goes into, current = the hole compensation it was sliced with."""
+    if test in ("flow_pass1", "flow_pass2"):
+        if current <= 0:
+            return "refused: give current, the flow ratio the pass was sliced with"
+        return calmath.flow(current, result, test.removeprefix("flow_"))
+    if test == "tolerance":
+        return calmath.tolerance(result, current)
+    return "refused: test must be flow_pass1, flow_pass2 or tolerance"
 
 
 @mcp.tool()

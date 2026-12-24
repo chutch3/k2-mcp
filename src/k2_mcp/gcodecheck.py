@@ -44,7 +44,7 @@ def _slots(v: str) -> list[str]:
     return [s.strip().strip('"') for s in re.split(r"[;,]", v)] if v else []
 
 
-def _slot_name(tool: int) -> str:
+def slot_name(tool: int) -> str:
     """T0-T3 are CFS 1 slots A-D, T4-T7 CFS 2, and so on."""
     unit = f"CFS{tool // 4 + 1} " if tool >= 4 else ""
     return f"{unit}{'ABCD'[tool % 4]}"
@@ -177,7 +177,7 @@ def check(path: Path, records: dict[str, dict] | None = None) -> str:
     for i in used:
         g = f"{grams[i]:g} g" if i < len(grams) else "?"
         out.append(
-            f"slot {_slot_name(i)} (T{i}): {at(names, i)} [{at(types, i)}], "
+            f"slot {slot_name(i)} (T{i}): {at(names, i)} [{at(types, i)}], "
             f"nozzle {at(nozzle, i)}°C, bed {at(beds, i)}°C, {g}; {_size_line(cfg, i)}"
         )
     out.append(
@@ -228,6 +228,6 @@ def check(path: Path, records: dict[str, dict] | None = None) -> str:
         par = parents(cfg)
         for i in used:
             for w in calibration.compare(records, at(names, i), at(par, i), calibration.slot_values(cfg, i)):
-                warnings.append(f"slot {_slot_name(i)}: {w}")
+                warnings.append(f"slot {slot_name(i)}: {w}")
     out.append("warnings:\n" + "\n".join(f"  - {w}" for w in warnings) if warnings else "warnings: none")
     return "\n".join(out)
