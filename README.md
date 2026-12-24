@@ -85,14 +85,29 @@ uv run k2-watch --until done
 | print complete, print cancelled | default |
 | first layer done, filament sensor change | low |
 
+The toolhead sensor going empty during the end-of-print routine is the K2 pulling filament back
+into the CFS, so it's only logged (`filament unloaded`), not sent.
+
 For a self-hosted ntfy server with access control, set `K2_NTFY_TOKEN` to an access token.
 
-From an agent, set `K2_NTFY` in the MCP server's environment and use the tools instead:
+To keep the topic out of shell history and agent commands, put it in a private settings file
+instead. `k2-watch` and the MCP server read `K2_*` lines from `~/.config/k2-mcp/env` (or
+`$K2_CONFIG_DIR/env`); variables already set in the environment win, and the file is ignored
+unless only you can read it:
+
+```sh
+mkdir -p ~/.config/k2-mcp
+printf 'K2_NTFY=https://ntfy.sh/k2-some-long-random-name\n' > ~/.config/k2-mcp/env
+chmod 600 ~/.config/k2-mcp/env
+```
+
+From an agent, set `K2_NTFY` in that file or the MCP server's environment and use the tools instead:
 
 - `alerts("on")` starts `k2-watch` in the background for the current or next print. It
   outlives the agent session, stops when the print ends, and (on Linux, `keep_awake=True`)
   keeps the computer from sleeping until then. `alerts("status")` shows the latest events,
   `alerts("off")` stops it.
+- `upload(path, start=True, alerts=True)` uploads, starts the print and turns alerts on in one call.
 - `notify(message, priority=3, photo=False)` sends a one-off notification, e.g. a test.
 
 ## Development
