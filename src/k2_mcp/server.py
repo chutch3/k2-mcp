@@ -19,11 +19,13 @@ import httpx
 from mcp.server.mcpserver import Image, MCPServer
 
 from k2_mcp import calibration as calib
+from k2_mcp import config
 from k2_mcp.creality import CREALITY_ERRORS, creality, creality_set
 from k2_mcp.gcodecheck import check, parents, settings, used_slots
 from k2_mcp.gcodefile import layer_offset
 from k2_mcp.notify import Ntfy
 
+config.load_env()
 HOST = os.environ.get("K2_HOST", "").strip()
 BASE = f"http://{HOST}:7125"
 NO_HOST = "K2_HOST is not set: give the printer's IP or hostname in the K2_HOST environment variable"
@@ -668,11 +670,12 @@ async def files(limit: int = 8) -> str:
 
 
 @mcp.tool()
-async def upload(path: str, start: bool = False) -> str:
-    """Upload a local .gcode file to the printer; start=True also starts it (only when the user asked)."""
-    p = Path(path).expanduser()
-    if p.suffix != ".gcode" or not p.is_file():
-        return f"refused: {p} is not an existing .gcode file"
+async def upload(path: str, start: bool = False, alerts: bool = False) -> str:
+    """Upload a local .gcode file to the printer; start=True also starts it (only when the user asked).
+    alerts=True also turns on phone alerts for that print, as alerts('on') does."""
+    p = _gcode_path(path)
+    if isinstance(p, str):
+        return p
     data = {"root": "gcodes", "print": "true" if start else "false"}
     with p.open("rb") as fh:
         r = await _req(
@@ -684,7 +687,8 @@ async def upload(path: str, start: bool = False) -> str:
             data=data,
         )
     res = r.json()
-    return f"uploaded {res.get('item', {}).get('path', p.name)}; started={res.get('print_started', False)}"
+    out = f"uploaded {res.get('item', {}).get('path', p.name)}; started={res.get('print_started', False)}"
+    return out + (f"\n{await _alerts_on()}" if alerts else "")
 
 
 def _gcode_path(path: str) -> Path | str:
@@ -840,7 +844,16 @@ async def diagnose(lines: int = 15, since_min: float = 0) -> str:
     return text
 
 
-NO_NTFY = "phone alerts aren't set up: set K2_NTFY to your ntfy topic URL in the MCP server's environment"
+NO_NTFY = (
+    f"phone alerts aren't set up: put K2_NTFY=<your ntfy topic URL> in {config.ENV_FILE} (chmod 600) "
+    "and restart the MCP server, or set it in the server's environment"
+)
+
+
+def _no_ntfy() -> str:
+    return NO_NTFY + (f"\n{config.problem}" if config.problem else "")
+
+
 STATE_DIR = Path(os.environ.get("K2_STATE_DIR", "~/.cache/k2-mcp")).expanduser()
 ALERTS_PID, ALERTS_LOG = STATE_DIR / "alerts.pid", STATE_DIR / "alerts.log"
 ALERT_END = "print (complete|error|cancelled|paused)|printer error|lost contact|klipper down|off target"
@@ -854,7 +867,7 @@ async def notify(message: str, title: str = "K2", priority: int = 3, photo: bool
         return "refused: priority must be 1-5"
     n = Ntfy.from_env(None)
     if not n:
-        return NO_NTFY
+        return _no_ntfy()
     err = await n.send(title, message, priority, "printer", photo)
     return f"not sent: {err}" if err else f"sent (priority {priority}{', with photo' if photo else ''})"
 
@@ -913,10 +926,16 @@ async def alerts(action: str = "status", keep_awake: bool = True) -> str:
         return "alerts off"
     if action != "on":
         return "refused: action must be on, off or status"
+    return await _alerts_on(keep_awake)
+
+
+async def _alerts_on(keep_awake: bool = True) -> str:
+    """Start the background alert watcher, unless one is already running."""
+    pid = _alerts_pid()
     if pid:
         return f"alerts already on (pid {pid}); events are logged to {ALERTS_LOG}\n{_alerts_tail()}"
     if not os.environ.get("K2_NTFY", "").strip():
-        return NO_NTFY
+        return _no_ntfy()
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     watch = [sys.executable, "-m", "k2_mcp.watch", "--until", "done", "--wait-start"]
     cmd = (_awake_prefix() if keep_awake else []) + watch

@@ -22,9 +22,11 @@ import time
 import httpx
 import websockets
 
+from k2_mcp import config
 from k2_mcp.gcodefile import layer_offset
 from k2_mcp.notify import Ntfy
 
+config.load_env()
 HOST = os.environ.get("K2_HOST", "").strip()
 WS = f"ws://{HOST}:7125/websocket"
 HTTP = f"http://{HOST}:7125"
@@ -39,6 +41,9 @@ SUBSCRIBE = {
     "filament_switch_sensor filament_sensor": ["filament_detected"],
 }
 TERMINAL = {"complete", "error", "cancelled"}
+# important: the end G-code (unload, park) sits in the last few hundred bytes before Moonraker's
+# gcode_end_byte; Klipper also reads a little ahead of the move it runs, so allow some slack.
+END_SLACK_BYTES, END_PROGRESS = 1024, 0.995
 DRIFT_C, DRIFT_S = 10, 45  # note: heater off target by >10 °C for >45 s while printing = problem
 
 
@@ -197,7 +202,19 @@ class Watcher:
         if "filament_detected" in fs:
             was, self.filament = self.filament, fs["filament_detected"]
             if printing and was is True and not self.filament:
-                self.hit("runout", "filament sensor", "toolhead sensor went from filament to none")
+                if self.in_end_routine():
+                    # note: logged without a phone alert: the K2 pulls filament back to the CFS here
+                    emit("filament unloaded", "toolhead sensor went to none in the end-of-print routine")
+                else:
+                    self.hit("runout", "filament sensor", "toolhead sensor went from filament to none")
+
+    def in_end_routine(self) -> bool:
+        """True once the printer has read past the last printed move, into the end G-code."""
+        vs = self.s.get("virtual_sdcard", {})
+        end = self.meta.get("gcode_end_byte")
+        if end:
+            return (vs.get("file_position") or 0) >= end - END_SLACK_BYTES
+        return (vs.get("progress") or 0) >= END_PROGRESS
 
     def console(self, msg: str) -> None:
         if msg.startswith("!!") or re.search(r"key\d{3}", msg):
