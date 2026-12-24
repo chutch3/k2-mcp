@@ -39,11 +39,22 @@ to localhost only. The `snapshot` tool starts the bridge when it's needed.
 | `snapshot`, `light` | camera frame (optional zoom/crop); chamber light |
 | `timelapses`, `download_timelapse` | list and download the printer's own timelapse videos |
 | `files`, `upload`, `history` | G-code on the printer, upload (optionally start), past jobs |
-| `check_gcode` | read a local sliced file before printing: time, filament per CFS slot and temperatures, brim/supports/z-hop, each part's base, height and brim, with warnings |
+| `check_gcode` | read a local sliced file before printing: time, filament per CFS slot and temperatures, the settings that change part size (flow, fan, hole/contour/elephant-foot compensation, shrinkage), brim/supports/z-hop, each part's base, height and brim, with warnings, including a filament that doesn't match its calibration |
+| `calibration` | keep the settings each filament was calibrated to (flow ratio, fan, hole compensation, ...) on this computer, so `check_gcode` can warn when a slice drifts from them |
 | `diagnose` | recent errors from the console (timestamped, optionally only the last N minutes) and `klippy.log`, with known K2 codes explained |
 | `gcode` | raw G-code, with config-changing commands blocked |
 
 `heat`, `move_bed`, `move` and `extrude` refuse while the printer is busy outside a print, which is what a touchscreen Load, Unload or Flush looks like, so they never fight a routine started on the screen. Commands from this server run one at a time: calls made together queue in order instead of refusing each other, and turning heaters off or cancelling always goes through.
+
+### Calibration record
+
+After calibrating a filament (OrcaSlicer's flow ratio and tolerance tests), save the result from a
+slice made with the final settings: `calibration("save", gcode="~/part.gcode")`, or give single
+values such as `flow_ratio=0.812`. It is kept per OrcaSlicer filament preset in
+`~/.config/k2-mcp/calibration.json` (or `$K2_CONFIG_DIR`). `check_gcode` then warns when a slice
+uses other values or another preset, which is what happens when an older project brings back its
+own copy of the uncalibrated system filament, and flags filaments that were never calibrated.
+Settings set on single parts in OrcaSlicer aren't written into the G-code, so check those there.
 
 ## Command-line tools
 
@@ -91,7 +102,7 @@ uv sync
 uv run pre-commit install
 ```
 
-Checks: ruff, ty, gitleaks, and
+Checks: ruff, ty, pytest, gitleaks, and
 [agent-hooks](https://github.com/chutch3/agent-hooks) (`no-untagged-comments`).
 
 ### Releasing
