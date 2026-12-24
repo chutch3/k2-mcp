@@ -8,6 +8,8 @@ import math
 import re
 from pathlib import Path
 
+from k2_mcp import calibration
+
 SETTING = re.compile(r"^; ([\w \[\]()]+?) = (.*)$")
 AXIS = re.compile(r"([XYZE])(-?[\d.]+)")
 OBJECT_NAME = re.compile(r"NAME=(\S+)")
@@ -65,7 +67,43 @@ def _brims(objs: dict[str, _Obj], sections: list[tuple[str, list[tuple[float, fl
     return reach
 
 
-def check(path: Path) -> str:
+def settings(path: Path) -> dict[str, str]:
+    """Only the `; key = value` settings of a G-code file (first occurrence of each)."""
+    cfg: dict[str, str] = {}
+    with path.open(errors="replace") as fh:
+        for line in fh:
+            if line.startswith("; ") and (m := SETTING.match(line.rstrip("\n"))):
+                cfg.setdefault(m.group(1), m.group(2))
+    return cfg
+
+
+def used_slots(cfg: dict[str, str], tools: list[int] | None = None) -> list[int]:
+    """Filament slots (0-based) the slice uses: those with filament weight, else the tool changes."""
+    grams = [calibration.number(g) or 0 for g in _slots(cfg.get("filament used [g]", ""))]
+    return [i for i, g in enumerate(grams) if g > 0] or sorted(set(tools or []))
+
+
+def parents(cfg: dict[str, str]) -> list[str]:
+    """Parent preset of each filament slot's preset ('' when it is a system preset itself)."""
+    names = _slots(cfg.get("filament_settings_id", ""))
+    # note: inherits_group lists the print preset's parent, then one per filament, then the printer's
+    group = [g.strip().strip('"') for g in cfg.get("inherits_group", "").split(";")]
+    return group[1 : 1 + len(names)] if len(group) == len(names) + 2 else [""] * len(names)
+
+
+def _size_line(cfg: dict[str, str], i: int) -> str:
+    v = calibration.slot_values(cfg, i)
+    parts = [f"flow {calibration.fmt(v['flow_ratio'])}" if "flow_ratio" in v else "flow ?"]
+    if "shrink" in v and not calibration.same(v["shrink"], 100):
+        parts.append(f"shrink {calibration.fmt(v['shrink'])}%")
+    parts.append(f"fan max {calibration.fmt(v['fan_max'])}%" if "fan_max" in v else "fan max ?")
+    if "pressure_advance" in v:
+        parts.append(f"PA {calibration.fmt(v['pressure_advance'])}")
+    return ", ".join(parts)
+
+
+def check(path: Path, records: dict[str, dict] | None = None) -> str:
+    """Summary of a slice; with `records` (calibration.load()) also how it compares to calibration."""
     cfg: dict[str, str] = {}
     tools: list[int] = []
     objs: dict[str, _Obj] = {}
@@ -119,8 +157,8 @@ def check(path: Path) -> str:
             elif line.startswith("EXCLUDE_OBJECT_END"):
                 current = None
 
-    grams = [float(g) for g in _slots(cfg.get("filament used [g]", ""))]
-    used = [i for i, g in enumerate(grams) if g > 0] or sorted(set(tools))
+    grams = [calibration.number(g) or 0 for g in _slots(cfg.get("filament used [g]", ""))]
+    used = used_slots(cfg, tools)
     names, types = _slots(cfg.get("filament_settings_id", "")), _slots(cfg.get("filament_type", ""))
     nozzle = _slots(cfg.get("nozzle_temperature", ""))
     bed_type = cfg.get("curr_bed_type", "")
@@ -140,8 +178,15 @@ def check(path: Path) -> str:
         g = f"{grams[i]:g} g" if i < len(grams) else "?"
         out.append(
             f"slot {_slot_name(i)} (T{i}): {at(names, i)} [{at(types, i)}], "
-            f"nozzle {at(nozzle, i)}°C, bed {at(beds, i)}°C, {g}"
+            f"nozzle {at(nozzle, i)}°C, bed {at(beds, i)}°C, {g}; {_size_line(cfg, i)}"
         )
+    out.append(
+        f"size: hole compensation {cfg.get('xy_hole_compensation', '?')} mm"
+        f" | contour compensation {cfg.get('xy_contour_compensation', '?')} mm"
+        f" | elephant foot {cfg.get('elefant_foot_compensation', '?')} mm"
+        f" | first layer flow {cfg.get('first_layer_flow_ratio', '?')}"
+        " (settings on single parts aren't in the G-code: check them in OrcaSlicer)"
+    )
     out.append(
         f"bed: {bed_type or '?'} | nozzle {cfg.get('nozzle_diameter', '?')} mm {cfg.get('nozzle_type', '')}"
         f" | brim {cfg.get('brim_type', '?')} {cfg.get('brim_width', '?')} mm"
@@ -179,5 +224,10 @@ def check(path: Path) -> str:
     abrasive = [at(types, i) for i in used if re.search(r"CF|GF", at(types, i))]
     if abrasive and cfg.get("nozzle_type", "") == "brass":
         warnings.append(f"{', '.join(abrasive)} is abrasive and the nozzle is set to brass")
+    if records is not None:
+        par = parents(cfg)
+        for i in used:
+            for w in calibration.compare(records, at(names, i), at(par, i), calibration.slot_values(cfg, i)):
+                warnings.append(f"slot {_slot_name(i)}: {w}")
     out.append("warnings:\n" + "\n".join(f"  - {w}" for w in warnings) if warnings else "warnings: none")
     return "\n".join(out)

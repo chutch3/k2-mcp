@@ -53,6 +53,13 @@ repos:
             types: [python]
             pass_filenames: false
 
+          - id: pytest
+            name: Tests (pytest)
+            entry: uv run --frozen pytest -q
+            language: system
+            types: [python]
+            pass_filenames: false
+
           - id: uv-audit
             name: Audit dependencies (uv audit)
             # note: Pillow ImageMath advisory, no fixed release yet and k2-mcp never uses ImageMath;
