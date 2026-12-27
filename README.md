@@ -43,7 +43,7 @@ to localhost only. The `snapshot` tool starts the bridge when it's needed.
 | `diagnose` | recent errors from the console (timestamped, optionally only the last N minutes) and `klippy.log`, with known K2 codes explained |
 | `gcode` | raw G-code, with config-changing commands blocked |
 
-`heat`, `move_bed`, `move` and `extrude` refuse while the printer is busy outside a print, which is what a touchscreen Load, Unload or Flush looks like, so they never fight a routine started on the screen.
+`heat`, `move_bed`, `move` and `extrude` refuse while the printer is busy outside a print, which is what a touchscreen Load, Unload or Flush looks like, so they never fight a routine started on the screen. Commands from this server run one at a time: calls made together queue in order instead of refusing each other, and turning heaters off or cancelling always goes through.
 
 ## Command-line tools
 

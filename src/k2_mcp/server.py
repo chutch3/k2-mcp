@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import functools
 import io
 import logging
 import os
@@ -106,6 +107,8 @@ async def _gcode(script: str, wait: float = 120) -> str | None:
     except httpx.ReadTimeout:
         # important: Moonraker answers only when Klipper finishes the script; a read timeout
         # means it was delivered and is still running (RESUME reheats and purges for minutes).
+        global _running
+        _running = script.splitlines()[0]
         return None
     except httpx.HTTPError as e:
         raise RuntimeError(f"printer unreachable ({type(e).__name__}): {e}") from e
@@ -121,9 +124,27 @@ async def _send(script: str, wait: float) -> str:
 
 
 BUSY = (
-    "refused: the printer is busy running commands while no print is active, most likely a "
-    "touchscreen routine (Load, Unload, Flush). Wait for it to finish before sending anything."
+    "refused: the printer is busy with commands from the touchscreen or another app (a Load, Unload "
+    "or Flush looks like this). Wait for it to finish, then try again."
 )
+BUSY_OURS = "refused: the printer is still running an earlier command from here ({}). Wait for it to finish."
+SETTLE_S, SETTLE_STEP_S = 2.0, 0.5
+
+# note: one printer command from this server at a time; calls made together queue in order.
+_lock = asyncio.Lock()
+# note: first line of our last command that was still running when we stopped waiting for it.
+_running: str | None = None
+
+
+def _serial(fn):
+    """Run a printer-changing tool only after this server's earlier ones have finished."""
+
+    @functools.wraps(fn)
+    async def run(*args, **kwargs):
+        async with _lock:
+            return await fn(*args, **kwargs)
+
+    return run
 
 
 def _busy(st: dict) -> bool:
@@ -133,6 +154,26 @@ def _busy(st: dict) -> bool:
     return st["ps"]["state"] not in ("printing", "paused") and (
         st["s"].get("idle_timeout", {}).get("state") == "Printing"
     )
+
+
+async def _idle_state() -> tuple[dict, str | None]:
+    """Print, toolhead and extruder state plus a refusal if the printer stays busy with commands
+    that aren't ours. Call with _lock held, so our own commands have already returned."""
+    global _running
+    # important: the busy flag lingers a moment after a command returns; recheck briefly so a call
+    # sent straight after another isn't refused, while a real screen routine (much longer) still is.
+    # One small query per check: a full _state() listens to the Creality socket for 2 s.
+    end = time.monotonic() + SETTLE_S
+    while True:
+        q = await _query("print_stats", "idle_timeout", "toolhead", "extruder")
+        st = {"ps": q["print_stats"], "s": q}
+        if not _busy(st) or time.monotonic() >= end:
+            break
+        await asyncio.sleep(SETTLE_STEP_S)
+    if not _busy(st):
+        _running = None
+        return st, None
+    return st, BUSY_OURS.format(_running) if _running else BUSY
 
 
 async def _metadata(filename: str) -> dict:
@@ -384,6 +425,7 @@ async def download_timelapse(video_id: str = "latest") -> str:
 
 
 @mcp.tool()
+@_serial
 async def heat(bed: float | None = None, nozzle: float | None = None) -> str:
     """Set bed and/or nozzle target °C (0 = off). Doesn't wait; use wait(until='hot' or 'bed_soaked')."""
     cmds = []
@@ -397,20 +439,23 @@ async def heat(bed: float | None = None, nozzle: float | None = None) -> str:
         cmds.append(f"M104 S{nozzle:g}")
     if not cmds:
         return "nothing to do"
-    if (bed or nozzle) and _busy(await _state()):
-        return BUSY
+    if bed or nozzle:
+        _, refusal = await _idle_state()
+        if refusal:
+            return refusal
     await _gcode("\n".join(cmds))
     return "set: " + ", ".join(cmds) + "\n" + _format(await _state())
 
 
 @mcp.tool()
+@_serial
 async def move_bed(z: float) -> str:
     """Move the bed to absolute Z mm (bigger = further from nozzle). Only when idle and homed."""
-    st = await _state()
+    st, refusal = await _idle_state()
     if st["ps"]["state"] in ("printing", "paused"):
         return "refused: a print is active"
-    if _busy(st):
-        return BUSY
+    if refusal:
+        return refusal
     if "z" not in st["s"]["toolhead"].get("homed_axes", ""):
         return "refused: Z not homed (home first with gcode('G28'))"
     if not 0 <= z <= 250:
@@ -444,15 +489,16 @@ def _spot(where: str | None, lo: float, hi: float, now: float) -> float:
 
 
 @mcp.tool()
+@_serial
 async def move(spot: str = "", x: float | None = None, y: float | None = None) -> str:
     """Move the toolhead when no print is running, e.g. to reach the hotend or clear a jam.
     spot: front-left | front | front-right | left | center | right | back-left | back | back-right
     (front = towards the door). Or give absolute x and/or y mm. Needs X and Y homed."""
-    st = await _state()
+    st, refusal = await _idle_state()
     if st["ps"]["state"] == "printing":
         return "refused: a print is running (pause it first)"
-    if _busy(st):
-        return BUSY
+    if refusal:
+        return refusal
     th = st["s"]["toolhead"]
     if not {"x", "y"} <= set(th.get("homed_axes", "")):
         return "refused: X and Y not homed (home first with gcode('G28 X Y'))"
@@ -478,6 +524,7 @@ MAX_EXTRUDE_MM, MAX_EXTRUDE_SPEED = 100, 5
 
 
 @mcp.tool()
+@_serial
 async def extrude(mm: float, speed: float = 1) -> str:
     """Push filament through a hot nozzle (negative mm retracts), e.g. to purge or clear a clog.
     Only when no print or screen routine is running and the nozzle is at its target.
@@ -486,11 +533,11 @@ async def extrude(mm: float, speed: float = 1) -> str:
         return f"refused: mm must be non-zero and between -{MAX_EXTRUDE_MM} and {MAX_EXTRUDE_MM}"
     if not 0 < speed <= MAX_EXTRUDE_SPEED:
         return f"refused: speed must be above 0 and at most {MAX_EXTRUDE_SPEED} mm/s"
-    st = await _state()
+    st, refusal = await _idle_state()
     if st["ps"]["state"] == "printing":
         return "refused: a print is running"
-    if _busy(st):
-        return BUSY
+    if refusal:
+        return refusal
     ex = st["s"]["extruder"]
     if ex["target"] <= 0:
         return "refused: no nozzle target; heat it first (heat(nozzle=...) then wait(until='hot'))"
@@ -510,12 +557,14 @@ async def extrude(mm: float, speed: float = 1) -> str:
 
 
 @mcp.tool()
+@_serial
 async def pause() -> str:
     """Pause the running print."""
     return await _send("PAUSE", 20)
 
 
 @mcp.tool()
+@_serial
 async def resume() -> str:
     """Resume a paused print (e.g. after inserting a blade/magnet at a planned pause).
     The K2 reheats and purges first, so this usually returns before printing restarts."""
@@ -523,6 +572,7 @@ async def resume() -> str:
 
 
 @mcp.tool()
+@_serial
 async def cancel(confirm: bool = False) -> str:
     """Cancel the print. Requires confirm=True; only after the user explicitly asks."""
     if not confirm:
@@ -531,6 +581,7 @@ async def cancel(confirm: bool = False) -> str:
 
 
 @mcp.tool()
+@_serial
 async def gcode(script: str) -> str:
     """Run raw G-code / Klipper commands (newline-separated). Config-changing commands are blocked.
     Prefer move, extrude, heat and move_bed: they check the printer is idle and in range."""
