@@ -35,6 +35,7 @@ to localhost only. The `snapshot` tool starts the bridge when it's needed.
 | `wait` | block until `hot` (heaters at target), `bed_soaked`, `first_layer`, `paused`, `done` or any change; returns early on errors |
 | `heat`, `move_bed` | set bed/nozzle targets (bounded); move the bed when idle |
 | `move`, `extrude` | move the toolhead to a named spot or X/Y within the axis limits; push or retract filament through a hot nozzle |
+| `load`, `unload` | load a CFS slot to the toolhead (`load("A")`, or `"2B"` for another unit) the way the touchscreen does: heat, cut and pull back the old filament, feed, flush and park; unload the toolhead back into the CFS. Each checks the CFS and the toolhead sensor afterwards and says if they disagree |
 | `pause`, `resume`, `cancel` | job control (`cancel` needs `confirm=True`) |
 | `snapshot`, `light` | camera frame (optional zoom/crop; `inspect=True` brings the bed up into view after a print, see below); chamber light |
 | `timelapses`, `download_timelapse` | list and download the printer's own timelapse videos |
@@ -46,7 +47,7 @@ to localhost only. The `snapshot` tool starts the bridge when it's needed.
 | `diagnose` | recent errors from the console (timestamped, optionally only the last N minutes) and `klippy.log`, with known K2 codes explained |
 | `gcode` | raw G-code, with config-changing commands blocked |
 
-`heat`, `move_bed`, `move` and `extrude` refuse while the printer is busy outside a print, which is what a touchscreen Load, Unload or Flush looks like, so they never fight a routine started on the screen. Commands from this server run one at a time: calls made together queue in order instead of refusing each other, and turning heaters off or cancelling always goes through.
+`heat`, `move_bed`, `move`, `extrude`, `load` and `unload` refuse while the printer is busy outside a print, which is what a touchscreen Load, Unload or Flush looks like, so they never fight a routine started on the screen. Commands from this server run one at a time: calls made together queue in order instead of refusing each other, and turning heaters off or cancelling always goes through.
 
 `snapshot(inspect=True)` is for looking at a finished print, which the K2 leaves on a lowered
 bed. It raises the bed to the last print's height plus 15 mm below the nozzle (never nearer than

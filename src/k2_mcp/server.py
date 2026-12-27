@@ -742,6 +742,113 @@ async def extrude(mm: float, speed: float = 1) -> str:
     return f"{verb} {abs(mm):g} mm at {speed:g} mm/s, nozzle {ex['temperature']:.0f}°C"
 
 
+# important: the firmware's BOX_LOAD_MATERIAL doesn't pass a slot on to its steps, so the slot
+# would come from whatever the screen chose last; this runs the same steps itself with TNN on the
+# two that take it, which is how the touchscreen's Load shows up in klippy.log.
+CFS_LOAD_STEPS = (
+    "BOX_LOAD_MATERIAL_HEATING",
+    "BOX_LOAD_MATERIAL_CUT_MATERIAL",
+    "BOX_LOAD_MATERIAL_RETRUDE_MATERIAL",
+    "BOX_LOAD_MATERIAL_EXTRUDE_MATERIAL TNN={tnn}",
+    "BOX_LOAD_MATERIAL_MATERIAL_FLUSH TNN={tnn}",
+    "BOX_LOAD_MATERIAL_END",
+)
+CFS_UNLOAD = "BOX_QUIT_MATERIAL"
+CFS_WAIT_S = 600
+SLOT_RE = re.compile(r"^(?:T?([1-4]))?([A-D])$")
+
+
+def _tnn(slot: str) -> str | None:
+    """'A', '1A' or 'T1A' -> 'T1A' (unit 1 when none is given); None if it isn't a slot."""
+    m = SLOT_RE.match(slot.strip().upper())
+    return f"T{m.group(1) or '1'}{m.group(2)}" if m else None
+
+
+def _slot_material(box: dict, tnn: str) -> str | None:
+    """The material the CFS reports for a slot, None when the slot is empty or unknown."""
+    for entry in box.get("same_material") or []:
+        if len(entry) >= 4 and tnn in (entry[2] or []):
+            return entry[3] or None
+    u = box.get(tnn[:2]) or {}
+    kinds = u.get("material_type") or []
+    i = "ABCD".index(tnn[2])
+    if i < len(kinds) and kinds[i] not in ("-1", None, ""):
+        return "unknown material"
+    return None
+
+
+async def _cfs() -> tuple[dict, bool | None]:
+    """The CFS status and whether the toolhead sensor sees filament."""
+    q = await _query("box", "filament_switch_sensor filament_sensor")
+    return q.get("box") or {}, (q.get("filament_switch_sensor filament_sensor") or {}).get(
+        "filament_detected"
+    )
+
+
+async def _cfs_ready() -> str | None:
+    st, refusal = await _idle_state()
+    if st["ps"]["state"] in ("printing", "paused"):
+        return "refused: a print is active"
+    return refusal
+
+
+@mcp.tool()
+@_serial
+async def load(slot: str) -> str:
+    """Load a CFS slot to the toolhead, as the touchscreen's Load does: heat, cut and pull back
+    whatever is loaded, feed the slot, flush the old colour out at the purge spot, park.
+    slot: A-D on the first CFS, or 2B / T2B for another unit. Takes a few minutes. Refuses during
+    a print or a screen routine, or when the CFS reports the slot empty."""
+    tnn = _tnn(slot)
+    if not tnn:
+        return f"refused: {slot!r} isn't a CFS slot; use A-D, or 1A-4D for a unit"
+    if refusal := await _cfs_ready():
+        return refusal
+    box, _ = await _cfs()
+    if box.get("state") not in (None, "connect"):
+        return f"refused: the CFS isn't connected (state {box.get('state')!r})"
+    material = _slot_material(box, tnn)
+    if material is None:
+        return f"refused: the CFS reports no filament in {tnn}"
+    script = "\n".join(step.format(tnn=tnn) for step in CFS_LOAD_STEPS)
+    try:
+        done = await _gcode(script, CFS_WAIT_S)
+    except RuntimeError as e:
+        return f"load of {tnn} failed: {e}. Check the printer's screen before trying again"
+    if done is None:
+        return f"loading {tnn}: still running after {CFS_WAIT_S // 60} minutes; check the printer's screen"
+    box, sensed = await _cfs()
+    now = (box.get(tnn[:2]) or {}).get("filament")
+    if sensed is False:
+        return f"load of {tnn} finished but the toolhead sensor sees no filament; check the printer"
+    if now and now != tnn[2]:
+        return f"load finished but the CFS reports slot {now} loaded, not {tnn[2]}; check the printer"
+    return f"loaded {tnn} ({material}) to the toolhead\n" + _format(await _state(cr_age=None))
+
+
+@mcp.tool()
+@_serial
+async def unload() -> str:
+    """Unload the filament from the toolhead back into the CFS, as the touchscreen's Unload does:
+    heat, cut, pull it back, park. Refuses during a print or a screen routine, or when the
+    toolhead sensor sees no filament."""
+    if refusal := await _cfs_ready():
+        return refusal
+    _, sensed = await _cfs()
+    if sensed is False:
+        return "nothing to unload: the toolhead sensor sees no filament"
+    try:
+        done = await _gcode(CFS_UNLOAD, CFS_WAIT_S)
+    except RuntimeError as e:
+        return f"unload failed: {e}. Check the printer's screen before trying again"
+    if done is None:
+        return f"unloading: still running after {CFS_WAIT_S // 60} minutes; check the printer's screen"
+    _, sensed = await _cfs()
+    if sensed:
+        return "unload finished but the toolhead sensor still sees filament; check the printer"
+    return "unloaded the toolhead\n" + _format(await _state(cr_age=None))
+
+
 @mcp.tool()
 @_serial
 async def pause() -> str:
