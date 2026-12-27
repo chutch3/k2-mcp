@@ -28,7 +28,9 @@ from k2_mcp.notify import Ntfy
 config.load_env()
 HOST = os.environ.get("K2_HOST", "").strip()
 BASE = f"http://{HOST}:7125"
-NO_HOST = "K2_HOST is not set: give the printer's IP or hostname in the K2_HOST environment variable"
+NO_HOST = "K2_HOST is not set: give the printer's IP or hostname in the K2_HOST environment variable" + (
+    f" or in {config.ENV_FILE} ({config.problem})" if config.problem else ""
+)
 MAX_BED, MAX_NOZZLE = 110, 300
 BLOCKED_GCODE = ("SAVE_CONFIG", "FIRMWARE_RESTART", "RESTART", "M112")
 
@@ -687,8 +689,16 @@ async def upload(path: str, start: bool = False, alerts: bool = False) -> str:
             data=data,
         )
     res = r.json()
-    out = f"uploaded {res.get('item', {}).get('path', p.name)}; started={res.get('print_started', False)}"
-    return out + (f"\n{await _alerts_on()}" if alerts else "")
+    started = bool(res.get("print_started", False))
+    out = f"uploaded {res.get('item', {}).get('path', p.name)}; started={started}"
+    if not alerts:
+        return out
+    # important: only for a print this call started; otherwise a watcher would wait for (and keep
+    # the computer awake until) whatever print comes next
+    if not started:
+        why = "start=False" if not start else "the printer didn't start the print"
+        return out + f"\nalerts not turned on: {why}; use alerts('on') once the print is running"
+    return out + f"\n{await _alerts_on()}"
 
 
 def _gcode_path(path: str) -> Path | str:
@@ -955,10 +965,15 @@ async def _alerts_on(keep_awake: bool = True) -> str:
         return f"alerts already on (pid {pid}); events are logged to {ALERTS_LOG}\n{_alerts_tail()}"
     if not os.environ.get("K2_NTFY", "").strip():
         return _no_ntfy()
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    # note: private, since a failed alert's log line could name the ntfy server
+    STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        STATE_DIR.chmod(0o700)
     watch = [sys.executable, "-m", "k2_mcp.watch", "--until", "done", "--wait-start"]
     cmd = (_awake_prefix() if keep_awake else []) + watch
-    with ALERTS_LOG.open("w") as log:
+    fd = os.open(ALERTS_LOG, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w") as log:
         # important: a plain Popen in its own session, not asyncio's subprocess: asyncio kills
         # its children when the event loop closes, and alerts must outlive this MCP server.
         proc = await asyncio.to_thread(

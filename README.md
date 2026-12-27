@@ -97,8 +97,7 @@ unless only you can read it:
 
 ```sh
 mkdir -p ~/.config/k2-mcp
-printf 'K2_NTFY=https://ntfy.sh/k2-some-long-random-name\n' > ~/.config/k2-mcp/env
-chmod 600 ~/.config/k2-mcp/env
+(umask 077; printf 'K2_NTFY=https://ntfy.sh/k2-some-long-random-name\n' > ~/.config/k2-mcp/env)
 ```
 
 From an agent, set `K2_NTFY` in that file or the MCP server's environment and use the tools instead:

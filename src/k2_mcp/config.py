@@ -14,18 +14,31 @@ problem: str | None = None
 """Why the env file was ignored, for tools to explain a missing setting; None when it loaded or is absent."""
 
 
+def _value(raw: str) -> str:
+    """A value as a shell would read it: quotes removed, a trailing ' # comment' dropped."""
+    raw = raw.strip()
+    if raw[:1] in ("'", '"'):
+        end = raw.find(raw[0], 1)
+        if end > 0:
+            return raw[1:end]
+        return raw[1:]
+    cut = raw.find(" #")
+    cut = min((i for i in (cut, raw.find("\t#")) if i >= 0), default=-1)
+    return (raw[:cut] if cut >= 0 else raw).strip()
+
+
 def parse(text: str) -> dict[str, str]:
     out = {}
-    for raw in text.splitlines():
+    for raw in text.removeprefix("\ufeff").splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
-        key, value = line.removeprefix("export ").split("=", 1)
-        key, value = key.strip(), value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-            value = value[1:-1]
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if key.startswith("export") and key[6:7].isspace():
+            key = key[6:].strip()
         if key.startswith("K2_"):
-            out[key] = value
+            out[key] = _value(value)
     return out
 
 
@@ -33,22 +46,24 @@ def load_env(path: Path = ENV_FILE) -> dict[str, str]:
     """Put the file's K2_* settings into os.environ (without overriding) and return what it set."""
     global problem
     problem = None
+    # important: check the permissions of the file actually opened (fstat), not of the path, so it
+    # can't be swapped between the check and the read
     try:
-        st = path.stat()
+        with path.open("rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                problem = f"ignored {path}: it isn't a regular file"
+                return {}
+            if os.name == "posix":
+                if st.st_uid != os.getuid():
+                    problem = f"ignored {path}: it belongs to another user"
+                    return {}
+                if st.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+                    problem = f"ignored {path}: other users can read it (run: chmod 600 {path})"
+                    return {}
+            values = parse(fh.read().decode("utf-8", errors="replace"))
     except FileNotFoundError:
         return {}
-    except OSError as e:
-        problem = f"can't read {path}: {e}"
-        return {}
-    if os.name == "posix":
-        if st.st_uid != os.getuid():
-            problem = f"ignored {path}: it belongs to another user"
-            return {}
-        if st.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
-            problem = f"ignored {path}: other users can read it (run: chmod 600 {path})"
-            return {}
-    try:
-        values = parse(path.read_text())
     except OSError as e:
         problem = f"can't read {path}: {e}"
         return {}

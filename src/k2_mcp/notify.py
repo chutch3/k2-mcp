@@ -72,9 +72,18 @@ class Ntfy:
                 else:
                     r = await c.post(self.url, params=params)
             r.raise_for_status()
+        except httpx.HTTPStatusError as e:
+            # important: httpx's own message holds the URL, and the topic in it is the secret
+            return f"HTTP {e.response.status_code} {e.response.reason_phrase}".strip()
         except httpx.HTTPError as e:
-            return str(e) or type(e).__name__
+            return self.redact(f"{type(e).__name__}: {e}" if str(e) else type(e).__name__)
         return None
+
+    def redact(self, text: str) -> str:
+        """Text with the ntfy URL (and so the topic) taken out."""
+        topic = self.url.rsplit("/", 1)[-1]
+        text = text.replace(self.url, "<ntfy url>")
+        return text.replace(topic, "<topic>") if topic else text
 
     async def _snapshot(self) -> bytes | None:
         """Best-effort camera frame; alerts go out without one if the camera is unavailable."""

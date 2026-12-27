@@ -30,3 +30,29 @@ def test_file_others_can_read_is_ignored(tmp_path, monkeypatch):
 
 def test_missing_file_is_fine(tmp_path):
     assert config.load_env(tmp_path / "nope") == {} and config.problem is None
+
+
+def test_parse_handles_comments_quotes_bom_and_tab_export():
+    text = (
+        "﻿K2_HOST=192.0.2.1 # printer\n"
+        'K2_NTFY="https://ntfy.example/t" # mine\n'
+        "export\tK2_NTFY_TOKEN=tok\n"
+        "K2_A=x=y\r\n"
+        'K2_B="unbalanced\n'
+    )
+    assert config.parse(text) == {
+        "K2_HOST": "192.0.2.1",
+        "K2_NTFY": "https://ntfy.example/t",
+        "K2_NTFY_TOKEN": "tok",
+        "K2_A": "x=y",
+        "K2_B": "unbalanced",
+    }
+
+
+def test_directory_in_place_of_the_file_is_ignored(tmp_path):
+    (tmp_path / "env").mkdir()
+    assert config.load_env(tmp_path / "env") == {}
+
+
+def test_env_is_restored_between_tests():
+    assert "K2_NTFY" not in os.environ
