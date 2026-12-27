@@ -25,12 +25,27 @@ def flow(current: float, modifier: float, test: str = "") -> str:
     return out
 
 
+NONE_FIT = -1.0
+
+
 def tolerance(smallest_fit: float, current_comp: float = 0.0) -> str:
-    """Hole compensation from the smallest tolerance-test hole the 6 mm key goes into."""
-    if smallest_fit not in TOLERANCE_LABELS:
-        return f"refused: the labels are {', '.join(f'{x:g}' for x in TOLERANCE_LABELS)}"
+    """Hole compensation from the smallest tolerance-test hole the 6 mm key goes into
+    (NONE_FIT when it goes into none of them)."""
     holes = ", ".join(f"{x:g} = {KEY_MM + 2 * x:.2f} mm" for x in TOLERANCE_LABELS)
     head = f"Labels are clearance per side for the {KEY_MM:g} mm hex key; holes across flats: {holes}."
+    if smallest_fit == NONE_FIT:
+        top = TOLERANCE_LABELS[-1]
+        return (
+            f"{head}\nThe key doesn't fit even the {top:g} hole: holes print more than {top:g} mm per side "
+            f"too small at compensation {current_comp:g}. First check the key itself and that the flow "
+            f"ratio is calibrated; then raise hole compensation to about {current_comp + top:g} and "
+            "test again."
+        )
+    if smallest_fit not in TOLERANCE_LABELS:
+        return (
+            f"refused: the labels are {', '.join(f'{x:g}' for x in TOLERANCE_LABELS)}"
+            f" (or {NONE_FIT:g} when the key fits none)"
+        )
     if smallest_fit == 0:
         return (
             f"{head}\nThe key fits even the 0 hole, so holes are big enough at hole compensation "

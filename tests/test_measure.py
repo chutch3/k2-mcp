@@ -94,3 +94,87 @@ def test_project_lists_part_settings_and_stored_presets(tmp_path):
     assert "stock" not in out and "source_offset" not in out
     assert "stored slot A: PETG CF @System (flow 0.95)" in out
     assert "not your calibrated preset PETG CF @K2" in out
+
+
+def _with_speed_lines(walls: list[str], every: int = 3) -> list[str]:
+    """OrcaSlicer drops 'G1 F...' speed changes into the middle of walls; they don't end a loop."""
+    out = []
+    for i, line in enumerate(walls):
+        out.append(line)
+        if i and i % every == 0:
+            out.append(f"G1 F{3000 + i}")
+    return out
+
+
+def test_speed_only_lines_do_not_break_a_wall(gcode):
+    body = [
+        "EXCLUDE_OBJECT_START NAME=disc",
+        *layer(0.2, _with_speed_lines(ring(100, 100, 40, 400, cw=False))),
+        "EXCLUDE_OBJECT_END NAME=disc",
+    ]
+    out = features(gcode(body), z=0.2)
+    assert "outside here 80.40×80.40" in out and "broken" not in out
+
+
+def test_overhang_stretch_inside_an_outer_loop_counts(gcode):
+    loop = ring(100, 100, 10, 40, cw=False)
+    walls = [*loop[:20], ";TYPE:Overhang wall", *loop[20:30], ";TYPE:Outer wall", *loop[30:]]
+    body = ["EXCLUDE_OBJECT_START NAME=p", *layer(0.2, walls), "EXCLUDE_OBJECT_END NAME=p"]
+    out = features(gcode(body), z=0.2)
+    assert "outside here 20.40×20.40" in out and "broken" not in out
+
+
+def test_hole_running_anticlockwise_is_still_a_hole(gcode):
+    walls = [*square(100, 100, 14.8), *ring(100, 100, 3, 72, cw=False)]
+    body = ["EXCLUDE_OBJECT_START NAME=p", *layer(0.2, walls), "EXCLUDE_OBJECT_END NAME=p"]
+    out = features(gcode(body), z=0.2)
+    assert "outside here 30.00×30.00" in out and "1 hole" in out and "round Ø5.60" in out
+
+
+def test_file_without_part_labels_is_measured_as_one_plate(gcode):
+    out = features(gcode(layer(0.2, square(100, 100, 14.8))), z=0.2)
+    assert "no part labels" in out and "plate: outside here 30.00×30.00" in out
+
+
+def test_printing_object_comments_name_parts(gcode):
+    body = [
+        "; printing object block id:0 copy 0",
+        *layer(0.2, square(100, 100, 14.8)),
+        "; stop printing object",
+    ]
+    assert "block id:0 copy 0: outside here 30.00×30.00" in features(gcode(body), z=0.2)
+
+
+def test_tolerance_when_the_key_fits_no_hole():
+    out = calmath.tolerance(calmath.NONE_FIT, 0.0)
+    assert "doesn't fit even the 0.4 hole" in out and "about 0.4" in out
+
+
+def test_calibration_math_needs_a_result():
+    import asyncio
+
+    from k2_mcp import server
+
+    assert asyncio.run(server.calibration_math("tolerance")).startswith("refused: give result")
+
+
+def test_project_with_odd_settings_shapes(tmp_path):
+    model = (
+        '<config><object id="1"><metadata key="name" value="a"/><metadata key="extruder" value="0"/>'
+        '<part id="1"><metadata key="name" value="p"/><metadata key="extruder" value="3"/></part>'
+        "</object></config>"
+    )
+    path = tmp_path / "x.3MF"
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("Metadata/model_settings.config", model)
+        z.writestr("Metadata/project_settings.config", "[1, 2]")
+    try:
+        projectfile.describe(path)
+    except ValueError as e:
+        assert "isn't a settings object" in str(e)
+    else:
+        raise AssertionError("expected ValueError")
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("Metadata/model_settings.config", model)
+    out = projectfile.describe(path)
+    assert "a › p: filament slot C" in out and "slot D" not in out

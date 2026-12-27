@@ -47,6 +47,12 @@ def as_gcode_settings(project: dict) -> dict[str, str]:
     return out
 
 
+def _slot(meta: dict[str, str]) -> int | None:
+    """0-based filament slot from an 'extruder' value; '0' or nothing means the object's default."""
+    v = meta.get("extruder", "").strip()
+    return int(v) - 1 if v.isdigit() and int(v) > 0 else None
+
+
 def describe(path: Path, records: dict[str, dict] | None = None) -> str:
     """Per-part overrides by plate, plus the presets the project carries and how they match calibration."""
     with zipfile.ZipFile(path) as z:
@@ -58,13 +64,19 @@ def describe(path: Path, records: dict[str, dict] | None = None) -> str:
         objects = {}
         for obj in root.findall("object"):
             meta = _meta(obj)
-            slot = int(meta["extruder"]) - 1 if meta.get("extruder", "").isdigit() else None
+            slot = _slot(meta)
             if slot is not None:
                 used.add(slot)
             parts = []
             for part in obj.findall("part"):
                 pm = _meta(part)
-                if extra := _overrides(pm):
+                extra = _overrides(pm)
+                pslot = _slot(pm)
+                if pslot is not None:
+                    used.add(pslot)
+                    if pslot != slot:
+                        extra = {"filament slot": slot_name(pslot), **extra}
+                if extra:
                     parts.append((pm.get("name", "part"), extra))
             objects[obj.get("id")] = (meta.get("name", "?"), slot, _overrides(meta), parts)
         plates = []
@@ -89,8 +101,11 @@ def describe(path: Path, records: dict[str, dict] | None = None) -> str:
     else:
         out.append("  no per-part settings file in this project")
     if project:
-        cfg = as_gcode_settings(json.loads(project))
-        names = [n.strip().strip('"') for n in cfg.get("filament_settings_id", "").split(";")]
+        data = json.loads(project)
+        if not isinstance(data, dict):
+            raise ValueError(f"{PROJECT_SETTINGS} isn't a settings object")
+        cfg = as_gcode_settings(data)
+        names = calibration.names(cfg.get("filament_settings_id", ""))
         par = parents(cfg)
         comp = ", ".join(f"{k} {cfg[k]}" for k in PRESET_KEYS if k in cfg)
         out.append(

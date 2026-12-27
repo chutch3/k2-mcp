@@ -738,11 +738,19 @@ async def check_gcode(path: str, project: str = "") -> str:
         out = await asyncio.to_thread(check, p)
     if project:
         proj = Path(project).expanduser()
-        if proj.suffix != ".3mf" or not proj.is_file():
+        if proj.suffix.lower() != ".3mf" or not proj.is_file():
             return out + f"\nproject not read: {proj} is not an existing .3mf file" + note
         try:
             out += "\n" + await asyncio.to_thread(projectfile.describe, proj, records)
-        except (OSError, ValueError, zipfile.BadZipFile, ElementTree.ParseError) as e:
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            AttributeError,
+            zipfile.BadZipFile,
+            ElementTree.ParseError,
+        ) as e:
             out += f"\nproject not read: {e}"
     return out + note
 
@@ -761,11 +769,13 @@ async def measure_gcode(path: str, z: float | None = None, part: str = "") -> st
 
 
 @mcp.tool()
-async def calibration_math(test: str, current: float = 0.0, result: float = 0.0) -> str:
+async def calibration_math(test: str, current: float = 0.0, result: float | None = None) -> str:
     """Work out a setting from an OrcaSlicer calibration print, and say what its labels mean.
     test=flow_pass1 | flow_pass2: current = the flow ratio the pass was sliced with, result = the
     best square's number (e.g. -5). test=tolerance: result = the smallest label the 6 mm hex key
-    goes into, current = the hole compensation it was sliced with."""
+    goes into (-1 if it fits none), current = the hole compensation it was sliced with."""
+    if result is None:
+        return "refused: give result (the best square's number, or the smallest hole label the key fits)"
     if test in ("flow_pass1", "flow_pass2"):
         if current <= 0:
             return "refused: give current, the flow ratio the pass was sliced with"

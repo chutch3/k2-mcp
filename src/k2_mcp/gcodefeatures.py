@@ -120,31 +120,60 @@ def layers(path: Path) -> list[float]:
     return out
 
 
-def _read(path: Path, at: float) -> dict[str, _Part]:
-    """Outer-wall loops of every part on the layer at height `at`, and each part's overall extent."""
+WALLS = ("outer wall", "overhang wall")
+PRINTING_OBJECT = "; printing object "
+
+
+def _read(path: Path, at: float, fallback: str = "") -> tuple[dict[str, _Part], str]:
+    """Outer-wall loops of every part on the layer at height `at`, and each part's overall extent.
+
+    Parts come from EXCLUDE_OBJECT blocks, else '; printing object' comments, else `fallback`
+    (one part for the whole plate). Also returns OrcaSlicer's wall_direction setting ('' if absent).
+    """
     parts: dict[str, _Part] = {}
     x = y = z = 0.0
-    feature, width, current = "", 0.4, None
-    absolute_e, last_e = False, 0.0
+    feature, width, current = "", 0.4, fallback or None
+    absolute_e, last_e, labelled = False, 0.0, False
+    wall_direction = ""
     loop: list[Point] = []
+    # note: an overhang stretch only counts as outer wall when the loop also has real outer wall
+    has_outer = False
 
     def close() -> None:
-        if current and len(loop) >= 4:
-            parts[current].loops.append(loop.copy())
+        nonlocal has_outer
+        if current and len(loop) >= 4 and has_outer:
+            parts.setdefault(current, _Part()).loops.append(loop.copy())
         loop.clear()
+        has_outer = False
+
+    def start(name: str) -> None:
+        nonlocal current
+        close()
+        current = name
+        parts.setdefault(current, _Part())
 
     with path.open(errors="replace") as fh:
         for line in fh:
             c = line[:1]
             if c == ";":
                 if line.startswith(";TYPE:"):
-                    close()
-                    feature = line[6:].strip().lower()
+                    was, feature = feature, line[6:].strip().lower()
+                    # important: OrcaSlicer labels the overhanging stretch of an outer loop
+                    # 'Overhang wall' mid-loop, with no travel; that doesn't end the loop
+                    if not (was in WALLS and feature in WALLS):
+                        close()
                 elif line.startswith(";Z:"):
                     close()
                     z = float(line[3:])
                 elif line.startswith(";WIDTH:") and feature == "outer wall":
                     width = float(line[7:])
+                elif line.startswith("; wall_direction = "):
+                    wall_direction = line.split("=", 1)[1].strip()
+                elif not labelled and line.startswith(PRINTING_OBJECT):
+                    start(line[len(PRINTING_OBJECT) :].strip())
+                elif not labelled and line.startswith("; stop printing object"):
+                    close()
+                    current = fallback or None
                 continue
             if c == "G" and line[:3] in ("G1 ", "G0 ", "G2 ", "G3 "):
                 v = dict(AXIS.findall(line.split(";", 1)[0]))
@@ -152,10 +181,12 @@ def _read(path: Path, at: float) -> dict[str, _Part]:
                 e = float(v["E"]) if "E" in v else None
                 if e is not None and absolute_e:
                     e, last_e = e - last_e, e
-                extruding = e is not None and e > 0 and (nx, ny) != (x, y)
-                if extruding and current and feature == "outer wall":
-                    part = parts[current]
-                    if line[:2] in ("G2", "G3") and ("I" in v or "J" in v):
+                arc = line[:2] in ("G2", "G3") and ("I" in v or "J" in v)
+                moved = (nx, ny) != (x, y) or arc
+                extruding = e is not None and e > 0 and moved
+                if extruding and current and feature in WALLS:
+                    part = parts.setdefault(current, _Part())
+                    if arc:
                         pts = _arc(x, y, nx, ny, float(v.get("I", 0)), float(v.get("J", 0)), line[:2] == "G2")
                     else:
                         pts = [(nx, ny)]
@@ -163,7 +194,9 @@ def _read(path: Path, at: float) -> dict[str, _Part]:
                         part.grow(px, py)
                     part.top = max(part.top, z)
                     if abs(z - at) < 1e-6:
-                        part.width = width
+                        if feature == "outer wall":
+                            part.width = width
+                            has_outer = True
                         if not loop:
                             loop.append((x, y))
                         for q in pts:
@@ -171,9 +204,13 @@ def _read(path: Path, at: float) -> dict[str, _Part]:
                             # important: a scarf seam laps a small loop twice while ramping; cut each
                             # lap where it comes back to its start so laps aren't one twisted polygon
                             if len(loop) > 3 and math.dist(q, loop[0]) < width and _length(loop) > 4 * width:
+                                keep = has_outer
                                 close()
+                                has_outer = keep
                                 loop.append(q)
-                elif not extruding:
+                elif extruding or (moved and not extruding) or (e is not None and e < 0):
+                    # note: a loop ends at a travel, a retraction or other extrusion; lines that only
+                    # change speed (G1 F...) or height leave it open
                     close()
                 x, y = nx, ny
             elif line.startswith("M82"):
@@ -183,13 +220,29 @@ def _read(path: Path, at: float) -> dict[str, _Part]:
             elif line.startswith("G92") and "E" in line:
                 last_e = float(dict(AXIS.findall(line)).get("E", 0))
             elif line.startswith("EXCLUDE_OBJECT_START") and (m := OBJECT_NAME.search(line)):
-                close()
-                current = m.group(1)
-                parts.setdefault(current, _Part())
+                labelled = True
+                start(m.group(1))
             elif line.startswith("EXCLUDE_OBJECT_END"):
                 close()
                 current = None
-    return parts
+    close()
+    return parts, wall_direction
+
+
+def _inside(pt: Point, poly: list[Point]) -> bool:
+    """Whether a point lies inside a closed loop (ray casting)."""
+    px, py = pt
+    hit = False
+    for (ax, ay), (bx, by) in zip(poly, poly[1:] + poly[:1], strict=True):
+        if (ay > py) != (by > py) and px < ax + (py - ay) * (bx - ax) / (by - ay):
+            hit = not hit
+    return hit
+
+
+def _depth(L: list[Point], loops: list[list[Point]]) -> int:
+    """How many larger loops of the same part enclose this one."""
+    size = abs(_area(L))
+    return sum(1 for M in loops if M is not L and abs(_area(M)) > size and _inside(L[0], M))
 
 
 def _area(poly: list[Point]) -> float:
@@ -230,7 +283,11 @@ def features(path: Path, z: float | None = None, part: str = "") -> str:
         return "no layer markers (;Z:) in this file; was it sliced by OrcaSlicer?"
     want = zs[-1] / 2 if z is None else z
     at = min(zs, key=lambda h: (abs(h - want), h))
-    parts = _read(path, at)
+    parts, direction = _read(path, at)
+    note = ""
+    if not parts:
+        parts, direction = _read(path, at, fallback="plate")
+        note = " (no part labels in this file, so the whole plate is measured as one part)"
     if part:
         parts = {k: v for k, v in parts.items() if part.lower() in k.lower()}
         if not parts:
@@ -238,9 +295,11 @@ def features(path: Path, z: float | None = None, part: str = "") -> str:
     out = [
         (
             f"layer at z {at:g} mm (layer {zs.index(at) + 1} of {len(zs)}); sizes from the outer wall,"
-            " as designed (before printer error):"
+            f" as designed (before printer error){note}:"
         )
     ]
+    # note: OrcaSlicer runs outer contours anticlockwise and holes clockwise unless wall_direction is cw
+    sign = -1 if direction.lower() == "cw" else 1
     for name, p in parts.items():
         if p.box[0] == math.inf:
             continue
@@ -251,10 +310,14 @@ def features(path: Path, z: float | None = None, part: str = "") -> str:
         if not loops:
             out.append(f"  {name}: whole part {whole} mm, {p.top:g} mm tall; no outer wall at this height")
             continue
-        # important: OrcaSlicer runs outer contours anticlockwise and holes clockwise, which tells
-        # them apart even when text or a seam breaks the outside wall into pieces
-        outside = sorted((L for L in loops if _area(L) > 0), key=_area, reverse=True)
-        holes = [L for L in loops if _area(L) < 0]
+        # important: a loop inside an odd number of others is a hole. Direction is only a fallback for
+        # loops inside nothing while the outside wall is broken up (text, seams) and can't enclose them.
+        outside, holes = [], []
+        for L in loops:
+            d = _depth(L, loops)
+            hole = d % 2 == 1 if d or not broken else sign * _area(L) < 0
+            (holes if hole else outside).append(L)
+        outside.sort(key=lambda L: abs(_area(L)), reverse=True)
         here = []
         for L in outside[:MAX_OUTSIDES]:
             xs, ys = [q[0] for q in L], [q[1] for q in L]
@@ -264,8 +327,12 @@ def features(path: Path, z: float | None = None, part: str = "") -> str:
             )
         if len(outside) > MAX_OUTSIDES:
             here.append(f"+{len(outside) - MAX_OUTSIDES} smaller")
+        if broken:
+            label = "closed outlines here (the outside wall is broken up and not measured)"
+        else:
+            label = "outside here"
         out.append(
-            f"  {name}: outside here {', '.join(here) or 'none'} mm in X×Y; whole part {whole} mm,"
+            f"  {name}: {label} {', '.join(here) or 'none'} mm in X×Y; whole part {whole} mm,"
             f" {p.top:g} mm tall; {len(holes)} hole{'s' if len(holes) != 1 else ''}"
             + (f"; {broken} wall pieces too broken up to measure (text or seams)" if broken else "")
         )
