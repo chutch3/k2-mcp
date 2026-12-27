@@ -17,6 +17,7 @@ import zipfile
 from pathlib import Path
 from xml.etree import ElementTree
 
+import anyio
 import httpx
 from mcp.server.mcpserver import Image, MCPServer
 
@@ -170,7 +171,7 @@ async def _idle_state() -> tuple[dict, str | None]:
     global _running
     # important: the busy flag lingers a moment after a command returns; recheck briefly so a call
     # sent straight after another isn't refused, while a real screen routine (much longer) still is.
-    # One small query per check: a full _state() listens to the Creality socket for 2 s.
+    # One small query per check: a full _state() can listen to the Creality socket for 2 s.
     end = time.monotonic() + SETTLE_S
     while True:
         q = await _query("print_stats", "idle_timeout", "toolhead", "extruder")
@@ -204,7 +205,30 @@ def _hex(v: str) -> str:
     return "#" + v[-6:].upper() if v and v not in ("-1", "None") and len(v) >= 6 else "-"
 
 
-async def _state() -> dict:
+CR_MAX_AGE_S = 10.0
+# note: (when it was read, the Creality websocket's pushed status); reading it takes ~2 s
+_cr_cache: tuple[float, dict] | None = None
+
+
+def _cr_store(cr: dict) -> dict:
+    global _cr_cache
+    if cr:
+        _cr_cache = (time.monotonic(), cr)
+    return cr
+
+
+async def _cr(max_age: float = CR_MAX_AGE_S) -> dict:
+    """Creality's status (layer numbers, time left, error flags, light), reused for max_age seconds."""
+    if _cr_cache and time.monotonic() - _cr_cache[0] < max_age:
+        return _cr_cache[1]
+    try:
+        return _cr_store(await creality(HOST, listen=2))
+    except CREALITY_ERRORS:  # note: optional extra; never fail status on it
+        return {}
+
+
+async def _state(cr_age: float | None = CR_MAX_AGE_S) -> dict:
+    """Printer state; cr_age None skips Creality's status (layer, error flags) for a fast read."""
     s = await _query(
         "print_stats",
         "virtual_sdcard",
@@ -218,10 +242,7 @@ async def _state() -> dict:
     )
     ps = s["print_stats"]
     meta = await _metadata(ps.get("filename", ""))
-    try:
-        cr = await creality(HOST, listen=2)
-    except CREALITY_ERRORS:  # note: optional extra; never fail status on it
-        cr = {}
+    cr = {} if cr_age is None else await _cr(cr_age)
     return {"s": s, "ps": ps, "meta": meta, "cr": cr}
 
 
@@ -305,31 +326,183 @@ async def _go2rtc_up() -> bool:
 @mcp.tool()
 async def light(on: bool) -> str:
     """Turn the K2 chamber light on or off."""
-    st = await creality_set(HOST, lightSw=1 if on else 0)
+    st = _cr_store(await creality_set(HOST, lightSw=1 if on else 0))
     return f"light is {'on' if st.get('lightSw') else 'off'}"
 
 
 @mcp.tool()
 async def snapshot(
-    max_width: int = 1024, keep_light: bool = False, zoom: float = 1.0, cx: float = 0.5, cy: float = 0.5
+    max_width: int = 1024,
+    keep_light: bool = False,
+    zoom: float = 1.0,
+    cx: float = 0.5,
+    cy: float = 0.5,
+    inspect: bool = False,
 ) -> Image | str:
     """Current camera frame from the K2. Turns the chamber light on for the shot and back off
     afterwards unless it was already on or keep_light=True. Starts the local go2rtc bridge if needed.
     zoom (1–6) crops around (cx, cy), given as fractions of the frame (0,0 = top-left); the camera
-    looks across the bed from the front, so the plate centre sits around cx 0.5, cy 0.5."""
+    looks across the bed from the front, so the plate centre sits around cx 0.5, cy 0.5.
+    inspect=True, after a print, first brings the bed up into view (the K2 lowers it at the end)
+    and puts it back after the shot. It only moves when idle with Z homed, and keeps the nozzle at
+    least the last print's height plus 15 mm above the bed; it refuses unless that height is
+    confirmed by the slicer's header and the file is unchanged since it printed.
+    It assumes the last print is what is on the bed."""
+    if not inspect:
+        return await _photo(max_width, keep_light, zoom, cx, cy)
+    async with _lock:
+        plan = await _inspect_plan()
+        if isinstance(plan, str):
+            return plan
+        z_from, z_to, why, relative = plan
+        frame: Image | str = "no photo taken"
+        try:
+            # important: the bed only ever moves up to z_to, which keeps the part's full height plus
+            # INSPECT_MARGIN_MM clear of the nozzle
+            if await _gcode(f"G90\nG1 Z{z_to:.1f} F{INSPECT_FEED}\nM400", 120) is None:
+                frame = f"the bed was still moving to Z{z_to:.1f} after 2 minutes; check the printer"
+            else:
+                frame = await _photo(max_width, keep_light, zoom, cx, cy)
+        finally:
+            # important: put the bed back even if the call is cancelled or the photo fails
+            with anyio.CancelScope(shield=True):
+                back = await _inspect_restore(z_from, z_to, relative)
+    if isinstance(frame, str):
+        return f"{frame} (bed raised to Z{z_to:.1f} because {why}; {back})"
+    return frame if back.startswith("bed moved back") else f"photo taken, but {back}"
+
+
+async def _inspect_restore(z_from: float, z_to: float, relative: bool) -> str:
+    """Move the bed back after an inspection photo, unless a print or screen routine started meanwhile."""
+    try:
+        st, refusal = await _idle_state()
+        if st["ps"]["state"] in ("printing", "paused"):
+            return f"a print started, so the bed stays where the print put it (not back to Z{z_from:.1f})"
+        if refusal:
+            return f"bed left at about Z{z_to:.1f}, not moved back to Z{z_from:.1f}: {refusal}"
+        script = f"G90\nG1 Z{z_from:.1f} F{INSPECT_FEED}\nM400" + ("\nG91" if relative else "")
+        if await _gcode(script, 120) is None:
+            return f"the bed may still be moving back to Z{z_from:.1f}; check the printer"
+    except Exception as e:  # noqa: BLE001 - report, never hide where the bed is
+        return f"bed left at about Z{z_to:.1f}: moving it back to Z{z_from:.1f} failed ({e})"
+    return f"bed moved back to Z{z_from:.1f}"
+
+
+# note: how close to the nozzle inspect brings the bed: the part's height plus this margin, and
+# never nearer than INSPECT_MIN_Z (a nozzle-to-bed distance where the plate fills the view)
+INSPECT_MARGIN_MM, INSPECT_MIN_Z, INSPECT_FEED = 15.0, 50.0, 600
+INSPECT_MIN_GAIN_MM, INSPECT_AGREE_MM, INSPECT_MIN_HEIGHT = 10.0, 2.0, 1.0
+FINISHED = ("completed", "cancelled", "error")
+MAX_Z_HEADER = re.compile(rb"^; max_z_height: ([\d.]+)", re.MULTILINE)
+
+
+async def _header_height(name: str) -> float | None:
+    """OrcaSlicer's own '; max_z_height:' from the top of a file on the printer."""
+    r = await _req(
+        "GET",
+        f"/server/files/gcodes/{httpx.URL(name).raw_path.decode()}",
+        tries=2,
+        headers={"Range": "bytes=0-16383"},
+    )
+    m = MAX_Z_HEADER.search(r.content[:16384])
+    return float(m.group(1)) if m else None
+
+
+async def _part_height(st: dict) -> tuple[float, str] | str:
+    """Height of the part on the bed and the file it came from, or why that isn't known for sure.
+
+    The part is taken to be the last finished print. Its height must come from the slicer's own
+    header and agree with Moonraker's figures, and the file must not have changed since it printed.
+    """
+    try:
+        r = await _req("GET", "/server/history/list", params={"limit": 1, "order": "desc"}, tries=2)
+        jobs = r.json()["result"]["jobs"]
+    except (RuntimeError, KeyError, ValueError) as e:
+        return f"can't read the print history ({e})"
+    if not jobs:
+        return "there is no print in the history"
+    job = jobs[0]
+    name, status = job.get("filename", ""), job.get("status", "")
+    current = st["ps"].get("filename") or ""
+    if current and current != name:
+        return f"the printer has {current} loaded but the last print in the history is {name}"
+    if status not in FINISHED:
+        return f"the last print ({name}) is {status or 'in an unknown state'}"
+    then = job.get("metadata") or {}
+    now = await _metadata(name)
+    if not now:
+        return f"{name} is no longer on the printer, so its height can't be checked"
+    if then.get("modified") and now.get("modified") != then.get("modified"):
+        return f"{name} was replaced after it printed, so its height may not be the part's"
+    try:
+        header = await _header_height(name)
+    except RuntimeError as e:
+        return f"can't read {name} from the printer ({e})"
+    if header is None:
+        return f"{name} has no '; max_z_height:' line from the slicer"
+    others = [float(v) for v in (then.get("object_height"), now.get("object_height")) if v]
+    if any(abs(h - header) > INSPECT_AGREE_MM for h in others):
+        seen = ", ".join(f"{h:g}" for h in others)
+        return f"the heights for {name} disagree (slicer {header:g} mm, Moonraker {seen} mm)"
+    height = max([header, *others])
+    if height < INSPECT_MIN_HEIGHT:
+        return f"{name} reports a height of {height:g} mm, which can't be right"
+    return height, name
+
+
+async def _inspect_plan() -> tuple[float, float, str, bool] | str:
+    """(current Z, Z to raise the bed to, why, relative positioning on) or a refusal. Needs _lock."""
+    st, refusal = await _idle_state()
+    if st["ps"]["state"] in ("printing", "paused"):
+        return "refused: a print is active; use snapshot() without inspect"
+    if refusal:
+        return refusal
+    th = st["s"]["toolhead"]
+    if "z" not in th.get("homed_axes", ""):
+        return "refused: Z isn't homed, so the bed's position is unknown; use snapshot() without inspect"
+    known = await _part_height(st)
+    if isinstance(known, str):
+        return f"refused: {known}, so the bed stays where it is; use snapshot() without inspect"
+    height, name = known
+    z_now = th["position"][2]
+    z_to = max(height + INSPECT_MARGIN_MM, INSPECT_MIN_Z)
+    if z_to > z_now - INSPECT_MIN_GAIN_MM:
+        return (
+            f"refused: {name} is {height:g} mm tall and the bed is at Z{z_now:.0f}; "
+            f"raising it closer than Z{z_to:.0f} isn't safe, so it would gain little. "
+            "Use snapshot() without inspect"
+        )
+    try:
+        relative = not (await _query("gcode_move"))["gcode_move"].get("absolute_coordinates", True)
+    except (RuntimeError, KeyError):
+        relative = False
+    return z_now, z_to, f"{name} is {height:g} mm tall", relative
+
+
+# note: one photo at a time, so two never fight over the chamber light
+_light_lock = asyncio.Lock()
+
+
+async def _photo(max_width: int, keep_light: bool, zoom: float, cx: float, cy: float) -> Image | str:
+    async with _light_lock:
+        return await _photo_lit(max_width, keep_light, zoom, cx, cy)
+
+
+async def _photo_lit(max_width: int, keep_light: bool, zoom: float, cx: float, cy: float) -> Image | str:
     light_was_on = True
     try:
-        light_was_on = bool((await creality(HOST, listen=1.5)).get("lightSw"))
+        # note: fresh, not the cached status: someone may have just switched the light at the screen
+        light_was_on = bool((await _cr(max_age=0)).get("lightSw", False))
         if not light_was_on:
-            await creality_set(HOST, lightSw=1)
+            _cr_store(await creality_set(HOST, lightSw=1))
     except CREALITY_ERRORS:  # note: the light is a nicety; still take the frame
         light_was_on = True
     try:
         return await _grab_frame(max_width, zoom, cx, cy)
     finally:
         if not light_was_on and not keep_light:
-            with contextlib.suppress(*CREALITY_ERRORS):
-                await creality_set(HOST, lightSw=0)
+            with contextlib.suppress(*CREALITY_ERRORS), anyio.CancelScope(shield=True):
+                _cr_store(await creality_set(HOST, lightSw=0))
 
 
 async def _grab_frame(max_width: int, zoom: float = 1.0, cx: float = 0.5, cy: float = 0.5) -> Image | str:
@@ -452,7 +625,7 @@ async def heat(bed: float | None = None, nozzle: float | None = None) -> str:
         if refusal:
             return refusal
     await _gcode("\n".join(cmds))
-    return "set: " + ", ".join(cmds) + "\n" + _format(await _state())
+    return "set: " + ", ".join(cmds) + "\n" + _format(await _state(cr_age=None))
 
 
 @mcp.tool()
@@ -607,14 +780,14 @@ async def wait(until: str = "change", timeout_min: float = 20, soak_min: float =
     hot = every heater with a target (nozzle, bed) is within 1 °C of it.
     Always returns early if the print errors, pauses, is cancelled or finishes. Max 55 min per call."""
     deadline = time.monotonic() + min(timeout_min, 55) * 60
-    start = await _state()
+    start = await _state(cr_age=None)
     s0 = start["ps"]["state"]
     reached_at = None
     misses = 0
     layer2_file, layer2 = None, None
     while time.monotonic() < deadline:
         try:
-            st = await _state()
+            st = await _state(cr_age=None)
             misses = 0
         except RuntimeError:
             misses += 1
@@ -659,6 +832,7 @@ async def wait(until: str = "change", timeout_min: float = 20, soak_min: float =
             elif all(h["temperature"] >= h["target"] - 1 for h in on.values()):
                 why = " and ".join(f"{k} at {h['target']:.0f}°C" for k, h in on.items())
         if why:
+            st["cr"] = await _cr()
             return f"{why} ({time.strftime('%H:%M')})\n" + _format(st)
         await asyncio.sleep(5 if until == "hot" else 30)
     return f"timeout, still waiting for {until} ({time.strftime('%H:%M')})\n" + _format(await _state())
