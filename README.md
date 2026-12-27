@@ -36,7 +36,7 @@ to localhost only. The `snapshot` tool starts the bridge when it's needed.
 | `heat`, `move_bed` | set bed/nozzle targets (bounded); move the bed when idle |
 | `move`, `extrude` | move the toolhead to a named spot or X/Y within the axis limits; push or retract filament through a hot nozzle |
 | `load`, `unload` | load a CFS slot to the toolhead (`load("A")`, or `"2B"` for another unit) the way the touchscreen does: heat, cut and pull back the old filament, feed, flush and park; unload the toolhead back into the CFS. Each checks the CFS and the toolhead sensor afterwards and says if they disagree |
-| `moisture_test` | check whether the loaded filament is wet: heat to its print temperature, push a slow test strand out at the bed centre in view of the camera, cool it with the part fan and photograph it, then wipe the nozzle with the printer's own routine and turn the heater off |
+| `moisture_test` | check whether the loaded filament is wet: heat to its print temperature, push a slow test strand out at the bed centre in view of the camera, cool it with the part fan and photograph it, then wipe the nozzle with the printer's own routine and turn the heater off; `raise_bed=True` (bed empty) brings the bed up under the nozzle so the strand lands on the plate, homing Z first while the nozzle is cool |
 | `pause`, `resume`, `cancel` | job control (`cancel` needs `confirm=True`) |
 | `snapshot`, `light` | camera frame (optional zoom/crop; `inspect=True` brings the bed up into view after a print, see below); chamber light |
 | `timelapses`, `download_timelapse` | list and download the printer's own timelapse videos |
