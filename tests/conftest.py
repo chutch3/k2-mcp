@@ -65,3 +65,12 @@ def gcode(tmp_path: Path):
         return p
 
     return make
+
+
+@pytest.fixture(autouse=True)
+def _restore_environ():
+    """config.load_env writes os.environ directly; undo that after every test."""
+    saved = dict(os.environ)
+    yield
+    os.environ.clear()
+    os.environ.update(saved)
