@@ -50,3 +50,63 @@ def test_check_shows_size_settings_and_calibration_warnings(gcode):
     assert "hole compensation 0.1 mm" in out and "settings on single parts aren't in the G-code" in out
     assert "slot A: differs from calibration: flow ratio 0.812 (calibrated 0.9)" in out
     assert "calibration" not in check(gcode()).split("warnings")[1]
+
+
+def test_names_keeps_commas_and_semicolons_inside_quotes():
+    assert calib.names('"Pink, 230 @K2";"A;B @K2";;"C"') == ["Pink, 230 @K2", "A;B @K2", "", "C"]
+
+
+def test_preset_name_with_a_comma_lines_up_with_its_slot(gcode):
+    out = check(
+        gcode(
+            filament_settings_id='"PETG, CF @K2";"PLA @System"',
+            inherits_group='"0.2mm Std @K2";"PETG CF @System";;"K2 0.4 nozzle"',
+        ),
+        {"PETG, CF @K2": calib.stamp({"flow_ratio": 0.812})},
+    )
+    assert "slot A (T0): PETG, CF @K2" in out and "warnings: none" in out
+    assert parents(settings(gcode(filament_settings_id='"PETG, CF @K2";"PLA @System"'))) == [
+        "PETG CF @System",
+        "",
+    ]
+
+
+def test_bad_entries_are_skipped_not_fatal(tmp_path, gcode):
+    path = tmp_path / "cal.json"
+    path.write_text(
+        '{"A": 1, "B": {"values": [1]}, "PETG CF @K2": {"values": {"flow_ratio": "0.98x", "fan_max": 50}}}'
+    )
+    recs, bad = calib.load_checked(path)
+    assert bad == ["A"]
+    assert recs["B"]["values"] == {} and recs["PETG CF @K2"]["values"] == {"fan_max": 50.0}
+    assert "slot A" in check(gcode(), recs)
+    assert calib.describe("PETG CF @K2", recs["PETG CF @K2"])
+
+
+def test_non_object_record_is_an_error_not_overwritten(tmp_path):
+    path = tmp_path / "cal.json"
+    path.write_text("[1, 2]")
+    try:
+        calib.load(path)
+    except RuntimeError as e:
+        assert "isn't a JSON object" in str(e)
+    else:
+        raise AssertionError("expected an error")
+
+
+def test_save_leaves_no_temp_files(tmp_path):
+    path = tmp_path / "cal.json"
+    calib.save({"X": calib.stamp({"flow_ratio": 1})}, path)
+    calib.save({"Y": calib.stamp({"flow_ratio": 1})}, path)
+    assert [p.name for p in tmp_path.iterdir()] == ["cal.json"]
+    assert list(calib.load(path)) == ["Y"]
+
+
+def test_sibling_match_needs_exactly_one_and_no_generic_parent():
+    one = {"PETG CF @K2": calib.stamp({"flow_ratio": 0.812}, parent="PETG CF @System")}
+    hit = calib.find(one, "PETG CF @System", "")
+    assert hit is not None and hit[0] == "PETG CF @K2"
+    two = {**one, "PETG CF fast @K2": calib.stamp({"flow_ratio": 0.9}, parent="PETG CF @System")}
+    assert calib.find(two, "PETG CF @System", "") is None
+    generic = {"Brand Y PLA @K2": calib.stamp({"flow_ratio": 0.95}, parent="Generic PLA @System")}
+    assert calib.find(generic, "Brand X PLA @K2", "Generic PLA @System") is None

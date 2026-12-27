@@ -5,8 +5,11 @@ the OrcaSlicer filament preset name, e.g. "Fiberon PETG-rCF08 @K2". Values are t
 a calibration settled, stored under the same names OrcaSlicer writes into the G-code.
 """
 
+import csv
 import json
+import math
 import os
+import tempfile
 import time
 from pathlib import Path
 
@@ -28,29 +31,78 @@ SETTINGS = {
 NAMES = tuple(SETTINGS)
 
 
+class RecordError(RuntimeError):
+    """The calibration record file can't be used as it is."""
+
+
+def names(v: str) -> list[str]:
+    """A quoted, ';'-separated OrcaSlicer list such as filament_settings_id or inherits_group.
+
+    Preset names may hold commas or semicolons inside their quotes: '"A, 1";"B"' -> ['A, 1', 'B'].
+    """
+    if not v:
+        return []
+    return [f.strip() for f in next(csv.reader([v], delimiter=";", quotechar='"', skipinitialspace=True))]
+
+
+def _clean(rec: object) -> dict | None:
+    """A record with only usable values, or None when it isn't a record at all."""
+    if not isinstance(rec, dict):
+        return None
+    vals = rec.get("values", {})
+    vals = {k: v for k, v in vals.items() if number(v) is not None} if isinstance(vals, dict) else {}
+    out = {k: v for k, v in rec.items() if k != "values" and isinstance(v, str)}
+    return {**out, "values": {k: number(v) for k, v in vals.items()}}
+
+
 def load(path: Path = RECORD) -> dict[str, dict]:
+    """The records; entries that aren't records (e.g. after a hand edit) are left out."""
+    return load_checked(path)[0]
+
+
+def load_checked(path: Path = RECORD) -> tuple[dict[str, dict], list[str]]:
+    """The records plus the names of entries that were skipped because they aren't usable."""
     try:
         data = json.loads(path.read_text())
     except FileNotFoundError:
-        return {}
+        return {}, []
     except (OSError, ValueError) as e:
-        raise RuntimeError(f"can't read the calibration record {path}: {e}") from e
-    return data if isinstance(data, dict) else {}
+        raise RecordError(f"can't read the calibration record {path}: {e}") from e
+    if not isinstance(data, dict):
+        # important: refuse rather than return {}, or the next save would overwrite the file
+        raise RecordError(f"the calibration record {path} isn't a JSON object; fix or remove it")
+    good, bad = {}, []
+    for name, rec in data.items():
+        clean = _clean(rec)
+        if clean is None:
+            bad.append(str(name))
+        else:
+            good[str(name)] = clean
+    return good, bad
 
 
 def save(records: dict[str, dict], path: Path = RECORD) -> None:
+    """Write the records in one step: a unique temp file in the same folder, then a rename."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(records, indent=2, sort_keys=True) + "\n")
-    tmp.replace(path)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(json.dumps(records, indent=2, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def number(v: object) -> float | None:
     """A setting's value as a number: '100%' -> 100, '0.812' -> 0.812; None if it isn't one."""
     try:
-        return float(str(v).strip().rstrip("%"))
+        f = float(str(v).strip().rstrip("%"))
     except ValueError:
         return None
+    return f if math.isfinite(f) else None
 
 
 def slot_values(cfg: dict[str, str], slot: int) -> dict[str, float]:
@@ -98,14 +150,13 @@ def find(records: dict[str, dict], preset: str, parent: str) -> tuple[str, dict]
 
     A reopened project can carry its own copy of the system preset (e.g. "X @System") where the
     calibration lives in a user preset made from it ("X @K2"); the sibling match catches that.
+    Only an unambiguous sibling counts: exactly one record, and not through a Generic preset.
     """
     if preset in records:
         return preset, records[preset]
-    family = {preset, parent} - {""}
-    for name, rec in records.items():
-        if family & {name, rec.get("parent", "")}:
-            return name, rec
-    return None
+    family = {f for f in (preset, parent) if f and not f.lower().startswith("generic")}
+    hits = [(n, r) for n, r in records.items() if family & {n, r.get("parent", "")}]
+    return hits[0] if len(hits) == 1 else None
 
 
 def compare(records: dict[str, dict], preset: str, parent: str, used: dict[str, float]) -> list[str]:

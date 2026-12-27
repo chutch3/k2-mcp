@@ -83,11 +83,16 @@ def used_slots(cfg: dict[str, str], tools: list[int] | None = None) -> list[int]
     return [i for i, g in enumerate(grams) if g > 0] or sorted(set(tools or []))
 
 
+def presets(cfg: dict[str, str]) -> list[str]:
+    """Filament preset name per slot; names may contain commas or semicolons inside their quotes."""
+    return calibration.names(cfg.get("filament_settings_id", ""))
+
+
 def parents(cfg: dict[str, str]) -> list[str]:
     """Parent preset of each filament slot's preset ('' when it is a system preset itself)."""
-    names = _slots(cfg.get("filament_settings_id", ""))
+    names = presets(cfg)
     # note: inherits_group lists the print preset's parent, then one per filament, then the printer's
-    group = [g.strip().strip('"') for g in cfg.get("inherits_group", "").split(";")]
+    group = calibration.names(cfg.get("inherits_group", ""))
     return group[1 : 1 + len(names)] if len(group) == len(names) + 2 else [""] * len(names)
 
 
@@ -102,8 +107,9 @@ def _size_line(cfg: dict[str, str], i: int) -> str:
     return ", ".join(parts)
 
 
-def check(path: Path, records: dict[str, dict] | None = None) -> str:
-    """Summary of a slice; with `records` (calibration.load()) also how it compares to calibration."""
+def check(path: Path, records: dict[str, dict] | None = None, note: str = "") -> str:
+    """Summary of a slice; with `records` (calibration.load()) also how it compares to calibration.
+    `note` is added to the warnings, e.g. that some calibration entries couldn't be read."""
     cfg: dict[str, str] = {}
     tools: list[int] = []
     objs: dict[str, _Obj] = {}
@@ -159,7 +165,7 @@ def check(path: Path, records: dict[str, dict] | None = None) -> str:
 
     grams = [calibration.number(g) or 0 for g in _slots(cfg.get("filament used [g]", ""))]
     used = used_slots(cfg, tools)
-    names, types = _slots(cfg.get("filament_settings_id", "")), _slots(cfg.get("filament_type", ""))
+    names, types = presets(cfg), _slots(cfg.get("filament_type", ""))
     nozzle = _slots(cfg.get("nozzle_temperature", ""))
     bed_type = cfg.get("curr_bed_type", "")
     beds = _slots(cfg.get(BED_KEYS.get(bed_type, "hot_plate_temp"), ""))
@@ -229,5 +235,7 @@ def check(path: Path, records: dict[str, dict] | None = None) -> str:
         for i in used:
             for w in calibration.compare(records, at(names, i), at(par, i), calibration.slot_values(cfg, i)):
                 warnings.append(f"slot {_slot_name(i)}: {w}")
+    if note:
+        warnings.append(note)
     out.append("warnings:\n" + "\n".join(f"  - {w}" for w in warnings) if warnings else "warnings: none")
     return "\n".join(out)

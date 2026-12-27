@@ -20,7 +20,7 @@ from mcp.server.mcpserver import Image, MCPServer
 
 from k2_mcp import calibration as calib
 from k2_mcp.creality import CREALITY_ERRORS, creality, creality_set
-from k2_mcp.gcodecheck import check, parents, settings, used_slots
+from k2_mcp.gcodecheck import check, parents, presets, settings, used_slots
 from k2_mcp.gcodefile import layer_offset
 from k2_mcp.notify import Ntfy
 
@@ -706,10 +706,15 @@ async def check_gcode(path: str) -> str:
     if isinstance(p, str):
         return p
     try:
-        records = calib.load()
+        records, bad = calib.load_checked()
     except RuntimeError as e:
         return await asyncio.to_thread(check, p) + f"\n(calibration not checked: {e})"
-    return await asyncio.to_thread(check, p, records)
+    note = f"calibration entries skipped because they aren't readable: {', '.join(bad)}" if bad else ""
+    try:
+        return await asyncio.to_thread(check, p, records, note)
+    except Exception as e:  # noqa: BLE001
+        # important: a bad calibration entry must never stop the slice check itself
+        return await asyncio.to_thread(check, p) + f"\n(calibration not checked: {e})"
 
 
 @mcp.tool()
@@ -733,16 +738,19 @@ async def calibration(
     (filament may be left out when the slice uses one filament); the named values (flow_ratio,
     fan_max %, hole_comp mm, ...) set or override single ones. Save only values the user confirmed."""
     try:
-        records = calib.load()
+        records, bad = calib.load_checked()
     except RuntimeError as e:
         return str(e)
+    skipped = f"\n(skipped unreadable entries: {', '.join(bad)})" if bad else ""
     if action == "show":
         if not records:
-            return f"no calibrations recorded yet ({calib.RECORD})"
-        return "\n".join(calib.describe(n, r) for n, r in sorted(records.items()))
+            return f"no calibrations recorded yet ({calib.RECORD})" + skipped
+        return "\n".join(calib.describe(n, r) for n, r in sorted(records.items())) + skipped
     if action == "forget":
-        if records.pop(filament, None) is None:
+        if filament not in records:
             return f"nothing recorded for {filament!r}"
+        records = calib.load()
+        records.pop(filament, None)
         calib.save(records)
         return f"forgot {filament}"
     if action != "save":
@@ -753,12 +761,21 @@ async def calibration(
         if isinstance(p, str):
             return p
         cfg = await asyncio.to_thread(settings, p)
-        names = [n.strip().strip('"') for n in cfg.get("filament_settings_id", "").split(";")]
-        used = used_slots(cfg)
+        names = presets(cfg)
+        if "filament used [g]" not in cfg:
+            return (
+                "refused: that file doesn't say which filaments it uses (no 'filament used [g]');"
+                " is it an OrcaSlicer slice?"
+            )
+        used = [i for i in used_slots(cfg) if i < len(names)]
+        if not used:
+            return "refused: that slice doesn't use any filament slot it names"
         if filament:
-            slot = next((i for i, n in enumerate(names) if n == filament), None)
-            if slot is None:
+            # note: the same preset can sit in several slots; take the one the print uses
+            slots = [i for i, n in enumerate(names) if n == filament]
+            if not slots:
                 return f"refused: {filament!r} isn't in that slice (it has {', '.join(names)})"
+            slot = next((i for i in slots if i in used), slots[0])
         elif len(used) == 1:
             slot, filament = used[0], names[used[0]]
         else:
@@ -781,6 +798,8 @@ async def calibration(
         return "refused: name the filament preset to save"
     if not values:
         return "refused: nothing to save; give gcode= or values such as flow_ratio"
+    # important: reload just before writing so a save made meanwhile isn't lost
+    records = calib.load()
     rec = calib.update(records, filament, values, notes, parent)
     calib.save(records)
     return "saved " + calib.describe(filament, rec)

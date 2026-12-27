@@ -1,8 +1,14 @@
 """Shared helpers: small OrcaSlicer-style G-code files written to a temp dir."""
 
+import os
+import tempfile
 from pathlib import Path
 
 import pytest
+
+# important: set before any k2_mcp import so tests never read or write the real ~/.config/k2-mcp
+os.environ["K2_CONFIG_DIR"] = tempfile.mkdtemp(prefix="k2-mcp-test-")
+os.environ.pop("K2_NTFY", None)
 
 HEADER = {
     "filament_settings_id": '"PETG CF @K2";"PLA @System"',
