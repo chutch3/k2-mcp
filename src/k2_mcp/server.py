@@ -18,8 +18,9 @@ from pathlib import Path
 import httpx
 from mcp.server.mcpserver import Image, MCPServer
 
+from k2_mcp import calibration as calib
 from k2_mcp.creality import CREALITY_ERRORS, creality, creality_set
-from k2_mcp.gcodecheck import check
+from k2_mcp.gcodecheck import check, parents, presets, settings, used_slots
 from k2_mcp.gcodefile import layer_offset
 from k2_mcp.notify import Ntfy
 
@@ -686,16 +687,122 @@ async def upload(path: str, start: bool = False) -> str:
     return f"uploaded {res.get('item', {}).get('path', p.name)}; started={res.get('print_started', False)}"
 
 
-@mcp.tool()
-async def check_gcode(path: str) -> str:
-    """Check a sliced .gcode file before printing it (read-only, local file).
-    Reports time, filament per CFS slot with temperatures, bed type, brim, supports, z-hop,
-    whether it starts with a tool change, and each part's base, height and brim, with warnings
-    such as a tall narrow part without enough brim."""
+def _gcode_path(path: str) -> Path | str:
     p = Path(path).expanduser()
     if p.suffix != ".gcode" or not p.is_file():
         return f"refused: {p} is not an existing .gcode file"
-    return await asyncio.to_thread(check, p)
+    return p
+
+
+@mcp.tool()
+async def check_gcode(path: str) -> str:
+    """Check a sliced .gcode file before printing it (read-only, local file).
+    Reports time, filament per CFS slot with temperatures and the settings that change part size
+    (flow ratio, fan, hole/contour/elephant-foot compensation, shrinkage), bed type, brim, supports,
+    z-hop, whether it starts with a tool change, and each part's base, height and brim. Warns about
+    e.g. a tall narrow part without enough brim, and a filament whose settings differ from its
+    calibration (see calibration) or that was never calibrated."""
+    p = _gcode_path(path)
+    if isinstance(p, str):
+        return p
+    try:
+        records, bad = calib.load_checked()
+    except RuntimeError as e:
+        return await asyncio.to_thread(check, p) + f"\n(calibration not checked: {e})"
+    note = f"calibration entries skipped because they aren't readable: {', '.join(bad)}" if bad else ""
+    try:
+        return await asyncio.to_thread(check, p, records, note)
+    except Exception as e:  # noqa: BLE001
+        # important: a bad calibration entry must never stop the slice check itself
+        return await asyncio.to_thread(check, p) + f"\n(calibration not checked: {e})"
+
+
+@mcp.tool()
+async def calibration(
+    action: str = "show",
+    filament: str = "",
+    gcode: str = "",
+    flow_ratio: float | None = None,
+    fan_max: float | None = None,
+    hole_comp: float | None = None,
+    contour_comp: float | None = None,
+    elephant_foot: float | None = None,
+    pressure_advance: float | None = None,
+    nozzle: float | None = None,
+    notes: str = "",
+) -> str:
+    """Calibrated settings per OrcaSlicer filament preset, kept on this computer; check_gcode warns
+    when a slice doesn't match them. action: show | save | forget.
+    save: filament is the preset name as OrcaSlicer shows it (e.g. "Fiberon PETG-rCF08 @K2").
+    gcode= a slice made with the calibrated settings records all of them for that filament's slot
+    (filament may be left out when the slice uses one filament); the named values (flow_ratio,
+    fan_max %, hole_comp mm, ...) set or override single ones. Save only values the user confirmed."""
+    try:
+        records, bad = calib.load_checked()
+    except RuntimeError as e:
+        return str(e)
+    skipped = f"\n(skipped unreadable entries: {', '.join(bad)})" if bad else ""
+    if action == "show":
+        if not records:
+            return f"no calibrations recorded yet ({calib.RECORD})" + skipped
+        return "\n".join(calib.describe(n, r) for n, r in sorted(records.items())) + skipped
+    if action == "forget":
+        if filament not in records:
+            return f"nothing recorded for {filament!r}"
+        records = calib.load()
+        records.pop(filament, None)
+        calib.save(records)
+        return f"forgot {filament}"
+    if action != "save":
+        return "refused: action must be show, save or forget"
+    values, parent = {}, ""
+    if gcode:
+        p = _gcode_path(gcode)
+        if isinstance(p, str):
+            return p
+        cfg = await asyncio.to_thread(settings, p)
+        names = presets(cfg)
+        if "filament used [g]" not in cfg:
+            return (
+                "refused: that file doesn't say which filaments it uses (no 'filament used [g]');"
+                " is it an OrcaSlicer slice?"
+            )
+        used = [i for i in used_slots(cfg) if i < len(names)]
+        if not used:
+            return "refused: that slice doesn't use any filament slot it names"
+        if filament:
+            # note: the same preset can sit in several slots; take the one the print uses
+            slots = [i for i, n in enumerate(names) if n == filament]
+            if not slots:
+                return f"refused: {filament!r} isn't in that slice (it has {', '.join(names)})"
+            slot = next((i for i in slots if i in used), slots[0])
+        elif len(used) == 1:
+            slot, filament = used[0], names[used[0]]
+        else:
+            several = ", ".join(names[i] for i in used)
+            return f"refused: the slice uses several filaments ({several}); name one"
+        values = calib.slot_values(cfg, slot)
+        par = parents(cfg)
+        parent = par[slot] if slot < len(par) else ""
+    given = {
+        "flow_ratio": flow_ratio,
+        "fan_max": fan_max,
+        "hole_comp": hole_comp,
+        "contour_comp": contour_comp,
+        "elephant_foot": elephant_foot,
+        "pressure_advance": pressure_advance,
+        "nozzle": nozzle,
+    }
+    values |= {k: float(v) for k, v in given.items() if v is not None}
+    if not filament:
+        return "refused: name the filament preset to save"
+    if not values:
+        return "refused: nothing to save; give gcode= or values such as flow_ratio"
+    # important: reload just before writing so a save made meanwhile isn't lost
+    records = calib.load()
+    rec = calib.update(records, filament, values, notes, parent)
+    calib.save(records)
+    return "saved " + calib.describe(filament, rec)
 
 
 @mcp.tool()
