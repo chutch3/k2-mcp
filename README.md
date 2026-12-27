@@ -51,9 +51,11 @@ to localhost only. The `snapshot` tool starts the bridge when it's needed.
 `snapshot(inspect=True)` is for looking at a finished print, which the K2 leaves on a lowered
 bed. It raises the bed to the last print's height plus 15 mm below the nozzle (never nearer than
 50 mm), takes the shot and moves the bed back. It only moves when the printer is idle with Z
-homed, and refuses when the last print's height is unknown or the bed is already about that
-close. It assumes the last print is what is on the bed, so don't use it after putting something
-taller there.
+homed. The height comes from the slicer's own `max_z_height` line in the last finished print's
+file and must agree with Moonraker's figures (within 2 mm); it refuses when the height can't be
+confirmed, when that file was replaced after it printed, or when the bed is already about that
+close. If a print starts meanwhile the bed is left alone. It assumes the last print is what is on
+the bed, so don't use it after putting something taller there.
 
 ### Calibration record
 

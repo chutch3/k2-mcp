@@ -17,6 +17,7 @@ import zipfile
 from pathlib import Path
 from xml.etree import ElementTree
 
+import anyio
 import httpx
 from mcp.server.mcpserver import Image, MCPServer
 
@@ -344,7 +345,8 @@ async def snapshot(
     looks across the bed from the front, so the plate centre sits around cx 0.5, cy 0.5.
     inspect=True, after a print, first brings the bed up into view (the K2 lowers it at the end)
     and puts it back after the shot. It only moves when idle with Z homed, and keeps the nozzle at
-    least the last print's height plus 15 mm above the bed; it refuses if that height is unknown.
+    least the last print's height plus 15 mm above the bed; it refuses unless that height is
+    confirmed by the slicer's header and the file is unchanged since it printed.
     It assumes the last print is what is on the bed."""
     if not inspect:
         return await _photo(max_width, keep_light, zoom, cx, cy)
@@ -352,40 +354,104 @@ async def snapshot(
         plan = await _inspect_plan()
         if isinstance(plan, str):
             return plan
-        z_from, z_to, why = plan
-        if await _gcode(f"G90\nG1 Z{z_to:.1f} F{INSPECT_FEED}\nM400", 120) is None:
-            return f"refused: the bed was still moving to Z{z_to:.1f} after 2 minutes; check the printer"
+        z_from, z_to, why, relative = plan
+        frame: Image | str = "no photo taken"
         try:
-            frame = await _photo(max_width, keep_light, zoom, cx, cy)
+            # important: the bed only ever moves up to z_to, which keeps the part's full height plus
+            # INSPECT_MARGIN_MM clear of the nozzle
+            if await _gcode(f"G90\nG1 Z{z_to:.1f} F{INSPECT_FEED}\nM400", 120) is None:
+                frame = f"the bed was still moving to Z{z_to:.1f} after 2 minutes; check the printer"
+            else:
+                frame = await _photo(max_width, keep_light, zoom, cx, cy)
         finally:
-            await _gcode(f"G90\nG1 Z{z_from:.1f} F{INSPECT_FEED}", 120)
+            # important: put the bed back even if the call is cancelled or the photo fails
+            with anyio.CancelScope(shield=True):
+                back = await _inspect_restore(z_from, z_to, relative)
     if isinstance(frame, str):
-        return f"{frame} (bed raised to Z{z_to:.1f} because {why}, then moved back to Z{z_from:.1f})"
-    return frame
+        return f"{frame} (bed raised to Z{z_to:.1f} because {why}; {back})"
+    return frame if back.startswith("bed moved back") else f"photo taken, but {back}"
+
+
+async def _inspect_restore(z_from: float, z_to: float, relative: bool) -> str:
+    """Move the bed back after an inspection photo, unless a print or screen routine started meanwhile."""
+    try:
+        st, refusal = await _idle_state()
+        if st["ps"]["state"] in ("printing", "paused"):
+            return f"a print started, so the bed stays where the print put it (not back to Z{z_from:.1f})"
+        if refusal:
+            return f"bed left at about Z{z_to:.1f}, not moved back to Z{z_from:.1f}: {refusal}"
+        script = f"G90\nG1 Z{z_from:.1f} F{INSPECT_FEED}\nM400" + ("\nG91" if relative else "")
+        if await _gcode(script, 120) is None:
+            return f"the bed may still be moving back to Z{z_from:.1f}; check the printer"
+    except Exception as e:  # noqa: BLE001 - report, never hide where the bed is
+        return f"bed left at about Z{z_to:.1f}: moving it back to Z{z_from:.1f} failed ({e})"
+    return f"bed moved back to Z{z_from:.1f}"
 
 
 # note: how close to the nozzle inspect brings the bed: the part's height plus this margin, and
 # never nearer than INSPECT_MIN_Z (a nozzle-to-bed distance where the plate fills the view)
 INSPECT_MARGIN_MM, INSPECT_MIN_Z, INSPECT_FEED = 15.0, 50.0, 600
-INSPECT_MIN_GAIN_MM = 10.0
+INSPECT_MIN_GAIN_MM, INSPECT_AGREE_MM, INSPECT_MIN_HEIGHT = 10.0, 2.0, 1.0
+FINISHED = ("completed", "cancelled", "error")
+MAX_Z_HEADER = re.compile(rb"^; max_z_height: ([\d.]+)", re.MULTILINE)
 
 
-async def _part_height(st: dict) -> tuple[float | None, str]:
-    """Height of the last print (what is assumed to be on the bed) and the file it came from."""
-    name = st["ps"].get("filename") or ""
-    if name and (h := (await _metadata(name)).get("object_height")):
-        return float(h), name
+async def _header_height(name: str) -> float | None:
+    """OrcaSlicer's own '; max_z_height:' from the top of a file on the printer."""
+    r = await _req(
+        "GET",
+        f"/server/files/gcodes/{httpx.URL(name).raw_path.decode()}",
+        tries=2,
+        headers={"Range": "bytes=0-16383"},
+    )
+    m = MAX_Z_HEADER.search(r.content[:16384])
+    return float(m.group(1)) if m else None
+
+
+async def _part_height(st: dict) -> tuple[float, str] | str:
+    """Height of the part on the bed and the file it came from, or why that isn't known for sure.
+
+    The part is taken to be the last finished print. Its height must come from the slicer's own
+    header and agree with Moonraker's figures, and the file must not have changed since it printed.
+    """
     try:
         r = await _req("GET", "/server/history/list", params={"limit": 1, "order": "desc"}, tries=2)
-        job = r.json()["result"]["jobs"][0]
-    except (RuntimeError, KeyError, IndexError, ValueError):
-        return None, name
-    h = (job.get("metadata") or {}).get("object_height")
-    return (float(h) if h else None), job.get("filename", name)
+        jobs = r.json()["result"]["jobs"]
+    except (RuntimeError, KeyError, ValueError) as e:
+        return f"can't read the print history ({e})"
+    if not jobs:
+        return "there is no print in the history"
+    job = jobs[0]
+    name, status = job.get("filename", ""), job.get("status", "")
+    current = st["ps"].get("filename") or ""
+    if current and current != name:
+        return f"the printer has {current} loaded but the last print in the history is {name}"
+    if status not in FINISHED:
+        return f"the last print ({name}) is {status or 'in an unknown state'}"
+    then = job.get("metadata") or {}
+    now = await _metadata(name)
+    if not now:
+        return f"{name} is no longer on the printer, so its height can't be checked"
+    if then.get("modified") and now.get("modified") != then.get("modified"):
+        return f"{name} was replaced after it printed, so its height may not be the part's"
+    try:
+        header = await _header_height(name)
+    except RuntimeError as e:
+        return f"can't read {name} from the printer ({e})"
+    if header is None:
+        return f"{name} has no '; max_z_height:' line from the slicer"
+    others = [float(v) for v in (then.get("object_height"), now.get("object_height")) if v]
+    if any(abs(h - header) > INSPECT_AGREE_MM for h in others):
+        seen = ", ".join(f"{h:g}" for h in others)
+        return f"the heights for {name} disagree (slicer {header:g} mm, Moonraker {seen} mm)"
+    height = max([header, *others])
+    if height < INSPECT_MIN_HEIGHT:
+        return f"{name} reports a height of {height:g} mm, which can't be right"
+    return height, name
 
 
-async def _inspect_plan() -> tuple[float, float, str] | str:
-    """(current Z, Z to raise the bed to, why) for an inspection photo, or a refusal. Needs _lock."""
+async def _inspect_plan() -> tuple[float, float, str, bool] | str:
+    """(current Z, Z to raise the bed to, why, relative positioning on) or a refusal. Needs _lock."""
     st, refusal = await _idle_state()
     if st["ps"]["state"] in ("printing", "paused"):
         return "refused: a print is active; use snapshot() without inspect"
@@ -394,27 +460,39 @@ async def _inspect_plan() -> tuple[float, float, str] | str:
     th = st["s"]["toolhead"]
     if "z" not in th.get("homed_axes", ""):
         return "refused: Z isn't homed, so the bed's position is unknown; use snapshot() without inspect"
-    height, name = await _part_height(st)
-    if height is None:
-        return (
-            "refused: can't tell how tall the part on the bed is (no height for the last print), so "
-            "the bed stays where it is; use snapshot() without inspect"
-        )
+    known = await _part_height(st)
+    if isinstance(known, str):
+        return f"refused: {known}, so the bed stays where it is; use snapshot() without inspect"
+    height, name = known
     z_now = th["position"][2]
     z_to = max(height + INSPECT_MARGIN_MM, INSPECT_MIN_Z)
     if z_to > z_now - INSPECT_MIN_GAIN_MM:
         return (
-            f"refused: {name or 'the last print'} is {height:g} mm tall and the bed is at Z{z_now:.0f}; "
+            f"refused: {name} is {height:g} mm tall and the bed is at Z{z_now:.0f}; "
             f"raising it closer than Z{z_to:.0f} isn't safe, so it would gain little. "
             "Use snapshot() without inspect"
         )
-    return z_now, z_to, f"{name or 'last print'} is {height:g} mm tall"
+    try:
+        relative = not (await _query("gcode_move"))["gcode_move"].get("absolute_coordinates", True)
+    except (RuntimeError, KeyError):
+        relative = False
+    return z_now, z_to, f"{name} is {height:g} mm tall", relative
+
+
+# note: one photo at a time, so two never fight over the chamber light
+_light_lock = asyncio.Lock()
 
 
 async def _photo(max_width: int, keep_light: bool, zoom: float, cx: float, cy: float) -> Image | str:
+    async with _light_lock:
+        return await _photo_lit(max_width, keep_light, zoom, cx, cy)
+
+
+async def _photo_lit(max_width: int, keep_light: bool, zoom: float, cx: float, cy: float) -> Image | str:
     light_was_on = True
     try:
-        light_was_on = bool((await _cr()).get("lightSw", True))
+        # note: fresh, not the cached status: someone may have just switched the light at the screen
+        light_was_on = bool((await _cr(max_age=0)).get("lightSw", False))
         if not light_was_on:
             _cr_store(await creality_set(HOST, lightSw=1))
     except CREALITY_ERRORS:  # note: the light is a nicety; still take the frame
@@ -423,7 +501,7 @@ async def _photo(max_width: int, keep_light: bool, zoom: float, cx: float, cy: f
         return await _grab_frame(max_width, zoom, cx, cy)
     finally:
         if not light_was_on and not keep_light:
-            with contextlib.suppress(*CREALITY_ERRORS):
+            with contextlib.suppress(*CREALITY_ERRORS), anyio.CancelScope(shield=True):
                 _cr_store(await creality_set(HOST, lightSw=0))
 
 

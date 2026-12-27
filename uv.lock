@@ -628,6 +628,7 @@ name = "k2-mcp"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "anyio" },
     { name = "av" },
     { name = "httpx" },
     { name = "mcp", extra = ["cli"] },
@@ -648,6 +649,7 @@ release = [
 
 [package.metadata]
 requires-dist = [
+    { name = "anyio", specifier = ">=4.16.0" },
     { name = "av", specifier = ">=19.1" },
     { name = "httpx", specifier = ">=0.29" },
     { name = "mcp", extras = ["cli"], specifier = ">=2.3" },
