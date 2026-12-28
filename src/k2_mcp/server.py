@@ -681,9 +681,21 @@ async def download_timelapse(video_id: str = "latest") -> str:
 
 
 @mcp.tool()
+async def heat(
+    bed: float | None = None, nozzle: float | None = None, wait: bool = False, timeout_min: float = 10
+) -> str:
+    """Set bed and/or nozzle target °C (0 = off). wait=True then blocks until every heater with a
+    target is within 1 °C of it (at most timeout_min), as wait(until='hot') does; for a soaked bed
+    use wait(until='bed_soaked')."""
+    out = await _set_heat(bed, nozzle)
+    if not wait or out.startswith(("refused", "nothing")) or not (bed or nozzle):
+        return out
+    # note: waits outside _lock, so turning a heater off or cancelling still goes through meanwhile
+    return out.split("\n")[0] + "\n" + await _wait_for("hot", timeout_min)
+
+
 @_serial
-async def heat(bed: float | None = None, nozzle: float | None = None) -> str:
-    """Set bed and/or nozzle target °C (0 = off). Doesn't wait; use wait(until='hot' or 'bed_soaked')."""
+async def _set_heat(bed: float | None, nozzle: float | None) -> str:
     cmds = []
     if bed is not None:
         if not 0 <= bed <= MAX_BED:
@@ -808,14 +820,26 @@ MAX_EXTRUDE_MM, MAX_EXTRUDE_SPEED = 100, 5
 
 @mcp.tool()
 @_serial
-async def extrude(mm: float, speed: float = 1) -> str:
+async def extrude(
+    mm: float, speed: float = 1, photo: bool = False, raise_bed: bool = False
+) -> list[Image | str] | str:
     """Push filament through a hot nozzle (negative mm retracts), e.g. to purge or clear a clog.
     Only when no print or screen routine is running and the nozzle is at its target.
-    speed in mm/s (default 1, max 5). Stop at once if the user hears clicking: the nozzle is blocked."""
+    speed in mm/s (default 1, max 5). Stop at once if the user hears clicking: the nozzle is blocked.
+    photo=True makes it a flow test: the nozzle moves to the bed centre where the camera sees it,
+    the strand is cooled with the part fan and photographed (whole frame and close-up) and left
+    hanging; the heater stays on. raise_bed=True (photo only, once the user confirms the bed is
+    empty) brings the bed 30 mm under the nozzle first so the strand coils on the lit plate, and
+    lowers it afterwards; with Z not homed that needs the nozzle below 150°C, so pass it before
+    heating or home Z first."""
     if not 0 < abs(mm) <= MAX_EXTRUDE_MM:
         return f"refused: mm must be non-zero and between -{MAX_EXTRUDE_MM} and {MAX_EXTRUDE_MM}"
     if not 0 < speed <= MAX_EXTRUDE_SPEED:
         return f"refused: speed must be above 0 and at most {MAX_EXTRUDE_SPEED} mm/s"
+    if (photo or raise_bed) and mm < 0:
+        return "refused: photo and raise_bed need a positive mm (a strand to look at)"
+    if raise_bed and not photo:
+        return "refused: raise_bed only goes with photo=True"
     st, refusal = await _idle_state()
     if st["ps"]["state"] == "printing":
         return "refused: a print is running"
@@ -829,6 +853,8 @@ async def extrude(mm: float, speed: float = 1) -> str:
             f"refused: nozzle at {ex['temperature']:.0f}°C, still heating to {ex['target']:.0f}°C "
             "(wait(until='hot'))"
         )
+    if photo:
+        return await _strand_test(ex["target"], mm, speed, raise_bed, False, False, FLOW_GUIDE)
     script = (
         f"SAVE_GCODE_STATE NAME=k2mcp_extrude\nM83\nG1 E{mm:g} F{speed * 60:g}\nM400\n"
         "RESTORE_GCODE_STATE NAME=k2mcp_extrude"
@@ -960,6 +986,13 @@ MOISTURE_GUIDE = (
     "where you snap it means dry (carbon-fibre filament is always matte, so ignore shine)."
 )
 
+FLOW_GUIDE = (
+    "Look: a smooth strand of even thickness that came out steadily means the extruder feeds well. "
+    "Thin or lumpy stretches, gaps, or a strand that kinks and bunches mean slipping (worn or "
+    "loose drive gears, a missing bearing, low tension) or a partial clog. Ask the user whether "
+    "they heard clicking: that is the gears skipping. The strand is left hanging: pull it off."
+)
+
 
 async def _filament_at_toolhead() -> bool | None:
     try:
@@ -1014,72 +1047,77 @@ async def moisture_test(
     if not MOISTURE_MIN_C <= temp <= MAX_NOZZLE:
         return f"refused: nozzle must be {MOISTURE_MIN_C}–{MAX_NOZZLE}°C"
     async with _lock:
-        st, refusal = await _idle_state()
-        if st["ps"]["state"] in ("printing", "paused"):
-            return "refused: a print is active"
-        if refusal:
-            return refusal
-        th = st["s"]["toolhead"]
-        if not {"x", "y"} <= set(th.get("homed_axes", "")):
-            return "refused: X and Y not homed (home first with gcode('G28 X Y'))"
-        if await _filament_at_toolhead() is False:
-            return "refused: the toolhead sensor sees no filament; load the slot first"
-        (x0, y0), (x1, y1) = th["axis_minimum"][:2], th["axis_maximum"][:2]
-        x, y = (x0 + x1) / 2, (y0 + y1) / 2
-        out: list[Image | str] = []
-        extruded = False
-        bed_back: float | None = None
-        if raise_bed:
-            z_homed = "z" in th.get("homed_axes", "")
-            if not z_homed:
-                hot = st["s"]["extruder"]["temperature"]
-                if hot >= MOISTURE_HOME_MAX_C:
-                    return (
-                        f"refused: Z isn't homed and the nozzle is at {hot:.0f}°C; homing Z needs it "
-                        f"below {MOISTURE_HOME_MAX_C:g}°C (turn the heater off and wait), "
-                        "or run without raise_bed"
-                    )
-                try:
-                    if await _gcode("G28 Z", 180) is None:
-                        return "Z homing was still running after 3 minutes; check the printer"
-                except RuntimeError as e:
-                    return f"refused: homing Z failed ({e})"
-                th = (await _query("toolhead"))["toolhead"]
-            z_now = th["position"][2]
-            bed_back = z_now if z_homed else max(z_now, MOISTURE_PARK_Z)
-        try:
-            if bed_back is not None:
-                # important: the bed only comes up because the user said it is empty
-                await _gcode(f"G90\nG1 X{x:.1f} Y{y:.1f} F3000\nG1 Z{MOISTURE_BED_Z:g} F600\nM400", 120)
-            if await _gcode(f"M109 S{temp:g}", 600) is None:
-                out.append(f"the nozzle hadn't reached {temp:g}°C after 10 minutes; check the printer")
-                return out
-            await _gcode(f"G90\nG1 X{x:.1f} Y{y:.1f} F3000\nM400", 60)
-            script = (
-                f"SAVE_GCODE_STATE NAME=k2mcp_moisture\nM83\nG1 E{mm:g} F{speed * 60:g}\nM400\n"
-                "RESTORE_GCODE_STATE NAME=k2mcp_moisture"
-            )
-            extruded = True
-            if await _gcode(script, mm / speed + 30) is None:
-                out.append(
-                    f"the test extrude was still running after {mm / speed + 30:.0f} s; check the printer"
+        return await _strand_test(temp, mm, speed, raise_bed, clean, True, MOISTURE_GUIDE)
+
+
+async def _strand_test(
+    temp: float, mm: float, speed: float, raise_bed: bool, clean: bool, heater_off: bool, guide: str
+) -> list[Image | str] | str:
+    """Push a strand out at the bed centre, cool and photograph it, then tidy up. Needs _lock."""
+    st, refusal = await _idle_state()
+    if st["ps"]["state"] in ("printing", "paused"):
+        return "refused: a print is active"
+    if refusal:
+        return refusal
+    th = st["s"]["toolhead"]
+    if not {"x", "y"} <= set(th.get("homed_axes", "")):
+        return "refused: X and Y not homed (home first with gcode('G28 X Y'))"
+    if await _filament_at_toolhead() is False:
+        return "refused: the toolhead sensor sees no filament; load the slot first"
+    (x0, y0), (x1, y1) = th["axis_minimum"][:2], th["axis_maximum"][:2]
+    x, y = (x0 + x1) / 2, (y0 + y1) / 2
+    out: list[Image | str] = []
+    extruded = False
+    bed_back: float | None = None
+    if raise_bed:
+        z_homed = "z" in th.get("homed_axes", "")
+        if not z_homed:
+            hot = st["s"]["extruder"]["temperature"]
+            if hot >= MOISTURE_HOME_MAX_C:
+                return (
+                    f"refused: Z isn't homed and the nozzle is at {hot:.0f}°C; homing Z needs it "
+                    f"below {MOISTURE_HOME_MAX_C:g}°C (turn the heater off and wait), "
+                    "or run without raise_bed"
                 )
-                return out
-            # note: the same 4 s part-fan blast the firmware's EXTRUDE_TEST uses to set the strand
-            await _gcode("SET_PIN PIN=fan0 VALUE=255\nG4 P4000\nSET_PIN PIN=fan0 VALUE=0", 30)
-            where = f", bed {MOISTURE_BED_Z:g} mm below" if bed_back is not None else ""
-            out.append(f"pushed out {mm:g} mm at {speed:g} mm/s, {temp:g}°C, nozzle at the bed centre{where}")
-            out.append(await _photo(1024, False, 1, 0.5, 0.5))
-            out.append(await _photo(1024, False, **STRAND_VIEW))
-        finally:
-            with anyio.CancelScope(shield=True):
-                # note: lower the bed first so the trip to the purge spot has the usual clearance
-                if bed_back is not None:
-                    out.append(await _moisture_bed_back(bed_back))
-                out.append(await _moisture_cleanup(clean and extruded))
-        out.append(MOISTURE_GUIDE)
-        out.append(_format(await _state()))
-        return out
+            try:
+                if await _gcode("G28 Z", 180) is None:
+                    return "Z homing was still running after 3 minutes; check the printer"
+            except RuntimeError as e:
+                return f"refused: homing Z failed ({e})"
+            th = (await _query("toolhead"))["toolhead"]
+        z_now = th["position"][2]
+        bed_back = z_now if z_homed else max(z_now, MOISTURE_PARK_Z)
+    try:
+        if bed_back is not None:
+            # important: the bed only comes up because the user said it is empty
+            await _gcode(f"G90\nG1 X{x:.1f} Y{y:.1f} F3000\nG1 Z{MOISTURE_BED_Z:g} F600\nM400", 120)
+        if await _gcode(f"M109 S{temp:g}", 600) is None:
+            out.append(f"the nozzle hadn't reached {temp:g}°C after 10 minutes; check the printer")
+            return out
+        await _gcode(f"G90\nG1 X{x:.1f} Y{y:.1f} F3000\nM400", 60)
+        script = (
+            f"SAVE_GCODE_STATE NAME=k2mcp_moisture\nM83\nG1 E{mm:g} F{speed * 60:g}\nM400\n"
+            "RESTORE_GCODE_STATE NAME=k2mcp_moisture"
+        )
+        extruded = True
+        if await _gcode(script, mm / speed + 30) is None:
+            out.append(f"the test extrude was still running after {mm / speed + 30:.0f} s; check the printer")
+            return out
+        # note: the same 4 s part-fan blast the firmware's EXTRUDE_TEST uses to set the strand
+        await _gcode("SET_PIN PIN=fan0 VALUE=255\nG4 P4000\nSET_PIN PIN=fan0 VALUE=0", 30)
+        where = f", bed {MOISTURE_BED_Z:g} mm below" if bed_back is not None else ""
+        out.append(f"pushed out {mm:g} mm at {speed:g} mm/s, {temp:g}°C, nozzle at the bed centre{where}")
+        out.append(await _photo(1024, False, 1, 0.5, 0.5))
+        out.append(await _photo(1024, False, **STRAND_VIEW))
+    finally:
+        with anyio.CancelScope(shield=True):
+            # note: lower the bed first so the trip to the purge spot has the usual clearance
+            if bed_back is not None:
+                out.append(await _moisture_bed_back(bed_back))
+            out.append(await _moisture_cleanup(clean and extruded, heater_off))
+    out.append(guide)
+    out.append(_format(await _state()))
+    return out
 
 
 async def _moisture_bed_back(z: float) -> str:
@@ -1092,8 +1130,8 @@ async def _moisture_bed_back(z: float) -> str:
     return f"bed lowered to Z{z:.1f}"
 
 
-async def _moisture_cleanup(wipe: bool) -> str:
-    """Wipe the strand off at the purge spot (the firmware's own moves) and turn the heater off."""
+async def _moisture_cleanup(wipe: bool, heater_off: bool = True) -> str:
+    """Wipe the strand off at the purge spot (the firmware's own moves); turn the heater off."""
     notes = []
     if wipe:
         try:
@@ -1105,6 +1143,8 @@ async def _moisture_cleanup(wipe: bool) -> str:
             notes.append(f"nozzle wipe failed ({e}); the strand may still hang from the nozzle")
     else:
         notes.append("no nozzle wipe")
+    if not heater_off:
+        return "; ".join(notes)
     try:
         await _gcode("M104 S0", 15)
         notes.append("heater off")
@@ -1212,6 +1252,10 @@ async def wait(until: str = "change", timeout_min: float = 20, soak_min: float =
             return f"{why} ({time.strftime('%H:%M')})\n" + _format(st)
         await asyncio.sleep(5 if until == "hot" else 30)
     return f"timeout, still waiting for {until} ({time.strftime('%H:%M')})\n" + _format(await _state())
+
+
+# note: heat() has a parameter named wait, so it reaches the tool through this name
+_wait_for = wait
 
 
 @mcp.tool()

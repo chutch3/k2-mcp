@@ -33,8 +33,8 @@ to localhost only. The `snapshot` tool starts the bridge when it's needed.
 |---|---|
 | `status` | state, file, progress, layer (from the printer), time left, temperatures, live pressure advance, CFS slot colours and materials (up to 4 units) or the spool holder, error flags; Klipper's own state and reason when it isn't ready (after a shutdown the print state is stale), and when a touchscreen routine is running |
 | `wait` | block until `hot` (heaters at target), `bed_soaked`, `first_layer`, `paused`, `done` or any change; returns early on errors |
-| `heat`, `move_bed` | set bed/nozzle targets (bounded); move the bed when idle |
-| `move`, `extrude` | move the toolhead to a named spot or X/Y within the axis limits; push or retract filament through a hot nozzle |
+| `heat`, `move_bed` | set bed/nozzle targets (bounded), `wait=True` to block until they're reached; move the bed when idle |
+| `move`, `extrude` | move the toolhead to a named spot or X/Y within the axis limits; push or retract filament through a hot nozzle; `extrude(photo=True)` is a flow test that pushes the strand out at the bed centre and photographs it (`raise_bed=True` brings the empty bed up under it) |
 | `load`, `unload` | load a CFS slot to the toolhead (`load("A")`, or `"2B"` for another unit) the way the touchscreen does: heat, cut and pull back the old filament, feed, flush and park; unload the toolhead back into the CFS. Each checks the CFS and the toolhead sensor afterwards and says if they disagree |
 | `moisture_test` | check whether the loaded filament is wet: heat to its print temperature, push a slow test strand out at the bed centre in view of the camera, cool it with the part fan and photograph it, then wipe the nozzle with the printer's own routine and turn the heater off; `raise_bed=True` (bed empty) brings the bed up under the nozzle so the strand lands on the plate, homing Z first while the nozzle is cool |
 | `pause`, `resume`, `cancel` | job control (`cancel` needs `confirm=True`) |

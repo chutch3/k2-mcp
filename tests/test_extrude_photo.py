@@ -1,0 +1,112 @@
+import asyncio
+
+import pytest
+
+from k2_mcp import server
+
+
+def idle(homed: str = "xyz", nozzle: float = 245, target: float = 245, z: float = 128):
+    async def fake() -> tuple[dict, str | None]:
+        th = {
+            "position": [0, 0, z, 0],
+            "homed_axes": homed,
+            "axis_minimum": [0, 0, 0, 0],
+            "axis_maximum": [255, 259, 260, 0],
+        }
+        ex = {"temperature": nozzle, "target": target, "can_extrude": True}
+        return {"ps": {"state": "standby"}, "s": {"toolhead": th, "extruder": ex}}, None
+
+    return fake
+
+
+@pytest.fixture
+def printer(monkeypatch):
+    sent: list[str] = []
+
+    async def gcode(script: str, wait: float = 120) -> str:
+        sent.append(script)
+        return "ok"
+
+    async def photo(*a, **kw) -> str:
+        sent.append("PHOTO")
+        return "frame"
+
+    async def query(*objs):
+        return {"filament_switch_sensor filament_sensor": {"filament_detected": True}}
+
+    async def state(*a, **kw):
+        return {}
+
+    monkeypatch.setattr(server, "_gcode", gcode)
+    monkeypatch.setattr(server, "_photo", photo)
+    monkeypatch.setattr(server, "_query", query)
+    monkeypatch.setattr(server, "_state", state)
+    monkeypatch.setattr(server, "_format", lambda st: "status")
+    monkeypatch.setattr(server, "_idle_state", idle())
+    return sent
+
+
+def test_plain_extrude_unchanged(printer):
+    out = asyncio.run(server.extrude(50, 2))
+    assert len(printer) == 1 and "G1 E50 F120" in printer[0]
+    assert out == "extruded 50 mm at 2 mm/s, nozzle 245°C"
+
+
+def test_photo_moves_to_centre_photographs_and_leaves_heater_on(printer):
+    out = asyncio.run(server.extrude(50, 2, photo=True))
+    assert printer[0] == "M109 S245"
+    assert printer[1] == "G90\nG1 X127.5 Y129.5 F3000\nM400"
+    assert "G1 E50 F120" in printer[2]
+    assert printer[4:6] == ["PHOTO", "PHOTO"]
+    # note: no wipe and no heater off: the strand stays for the user, the nozzle stays hot
+    assert not any("BOX_NOZZLE_CLEAN" in c or c == "M104 S0" for c in printer)
+    assert any("even thickness" in str(o) for o in out)
+
+
+def test_photo_raise_bed_with_z_homed_raises_and_lowers(printer):
+    asyncio.run(server.extrude(50, 2, photo=True, raise_bed=True))
+    assert printer[0] == "G90\nG1 X127.5 Y129.5 F3000\nG1 Z30 F600\nM400"
+    assert printer[-1] == "G90\nG1 Z128.0 F600\nM400"
+
+
+def test_photo_raise_bed_refuses_hot_nozzle_without_z_home(monkeypatch, printer):
+    monkeypatch.setattr(server, "_idle_state", idle(homed="xy"))
+    out = asyncio.run(server.extrude(50, 2, photo=True, raise_bed=True))
+    assert "below 150" in out
+    assert printer == []
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "why"),
+    [
+        ({"mm": -5, "photo": True}, "positive mm"),
+        ({"mm": 50, "raise_bed": True}, "only goes with photo"),
+    ],
+)
+def test_bad_combinations_refused(printer, kwargs, why):
+    out = asyncio.run(server.extrude(**kwargs))
+    assert out.startswith("refused") and why in out
+    assert printer == []
+
+
+def test_heat_wait_sets_then_waits(monkeypatch, printer):
+    waited = []
+
+    async def fake_wait(until: str, timeout_min: float) -> str:
+        waited.append((until, timeout_min))
+        return "nozzle at 245°C"
+
+    monkeypatch.setattr(server, "_wait_for", fake_wait)
+    out = asyncio.run(server.heat(nozzle=245, wait=True, timeout_min=5))
+    assert printer == ["M104 S245"]
+    assert waited == [("hot", 5)]
+    assert out == "set: M104 S245\nnozzle at 245°C"
+
+
+def test_heat_wait_skipped_when_turning_off(monkeypatch, printer):
+    async def fake_wait(*a):
+        raise AssertionError("should not wait")
+
+    monkeypatch.setattr(server, "_wait_for", fake_wait)
+    out = asyncio.run(server.heat(nozzle=0, wait=True))
+    assert out.startswith("set: M104 S0")
