@@ -138,6 +138,21 @@ into the CFS, so it's only logged (`filament unloaded`), not sent.
 
 For a self-hosted ntfy server with access control, set `K2_NTFY_TOKEN` to an access token.
 
+To ask the printer for an update from your phone, set `K2_NTFY_COMMANDS` to a second long random
+topic. While `k2-watch` runs, every alert gets **Status** and **Snapshot** buttons, and you can
+also publish to that topic from the ntfy app:
+
+| Message | Reply on the alert topic |
+|---|---|
+| `status` | progress, layer, time left, temperatures, CFS slots |
+| `snapshot` (or `photo`) | the same, with a camera photo |
+| anything else | the list of commands |
+
+Commands are read-only: nothing sent to the topic can move, heat, pause or stop the printer,
+since on the public server anyone who learns the topic can publish to it. The watcher answers
+at most one command every 10 s and ignores commands more than 2 minutes old. The two topics
+must differ, or the watcher would read its own replies.
+
 To keep the topic out of shell history and agent commands, put it in a private settings file
 instead. `k2-mcp watch` and the MCP server read `K2_*` lines from `~/.config/k2-mcp/env` (or
 `$K2_CONFIG_DIR/env`); variables already set in the environment win, and the file is ignored
@@ -145,7 +160,7 @@ unless only you can read it:
 
 ```sh
 mkdir -p ~/.config/k2-mcp
-(umask 077; printf 'K2_NTFY=https://ntfy.sh/k2-some-long-random-name\n' > ~/.config/k2-mcp/env)
+(umask 077; printf 'K2_NTFY=https://ntfy.sh/k2-some-long-random-name\nK2_NTFY_COMMANDS=https://ntfy.sh/k2-another-long-random-name\n' > ~/.config/k2-mcp/env)
 ```
 
 From an agent, set `K2_NTFY` in that file or the MCP server's environment and use the tools instead:

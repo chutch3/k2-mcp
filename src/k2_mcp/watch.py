@@ -9,10 +9,13 @@ exits when the --until event happens or the print ends/fails.
   k2-mcp watch --until any            # exit on the first event
   k2-mcp watch --progress 25          # also report every 25 %
   k2-mcp watch --ntfy https://ntfy.sh/your-topic   # also push alerts to your phone (or set K2_NTFY)
+
+With K2_NTFY_COMMANDS set to a second topic, it also answers status and snapshot sent there.
 """
 
 import argparse
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -233,9 +236,14 @@ class Watcher:
 
 
 async def run(args) -> int:
+    listener = asyncio.create_task(NOTIFY.listen()) if NOTIFY and NOTIFY.commands else None
     try:
         return await watch(args)
     finally:
+        if listener:
+            listener.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await listener
         if NOTIFY:
             await NOTIFY.drain()
 
