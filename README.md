@@ -71,24 +71,46 @@ stores (OrcaSlicer loads those when it opens the project, in place of your saved
 
 ## Command-line tools
 
+`k2-mcp` with no arguments runs the MCP server. Its subcommands are for people, status bars
+and scripts:
+
 ```sh
-uv run k2-watch --until done --progress 25   # one line per event: first layer, pauses, errors, finish
-uv run k2-snap                               # camera preview in the terminal
-uv run k2-snap --live                        # live video in the browser
+uv run k2-mcp status                          # K2 ▕████████▋     ▏43% · L44/158 · 23m left · 245/70°C
+uv run k2-mcp status --json                   # the same as JSON
+uv run k2-mcp watch --until done --progress 25   # one line per event: first layer, pauses, errors, finish
+uv run k2-mcp snap                            # camera preview in the terminal
+uv run k2-mcp snap --live                     # live video in the browser
 ```
 
-`k2-watch` subscribes to Moonraker's websocket, so events arrive as they happen. It's
+### Progress in a status bar
+
+`k2-mcp status` prints one line and always exits 0. When the printer can't be reached it
+prints `K2 offline`, so anything that runs a command on a timer can show it. Some examples:
+
+```sh
+# Claude Code: ~/.claude/settings.json
+"statusLine": {"type": "command", "command": "uv run --directory /path/to/k2-mcp k2-mcp status"}
+
+# tmux: ~/.tmux.conf
+set -g status-right '#(uv run --directory /path/to/k2-mcp k2-mcp status)'
+set -g status-interval 10
+
+# a spare terminal
+watch -n 10 uv run --directory /path/to/k2-mcp k2-mcp status
+```
+
+`k2-mcp watch` subscribes to Moonraker's websocket, so events arrive as they happen. It's
 designed to run as a background task an agent can react to.
 
 ### Phone alerts (optional)
 
-`k2-watch` can push events to your phone through [ntfy](https://ntfy.sh). Install the ntfy
+`k2-mcp watch` can push events to your phone through [ntfy](https://ntfy.sh). Install the ntfy
 app, subscribe to a long random topic name (on the public server the name is the only
 protection), and pass the topic URL:
 
 ```sh
 export K2_NTFY=https://ntfy.sh/k2-some-long-random-name
-uv run k2-watch --until done
+uv run k2-mcp watch --until done
 ```
 
 | Event | Priority |
@@ -104,7 +126,7 @@ into the CFS, so it's only logged (`filament unloaded`), not sent.
 For a self-hosted ntfy server with access control, set `K2_NTFY_TOKEN` to an access token.
 
 To keep the topic out of shell history and agent commands, put it in a private settings file
-instead. `k2-watch` and the MCP server read `K2_*` lines from `~/.config/k2-mcp/env` (or
+instead. `k2-mcp watch` and the MCP server read `K2_*` lines from `~/.config/k2-mcp/env` (or
 `$K2_CONFIG_DIR/env`); variables already set in the environment win, and the file is ignored
 unless only you can read it:
 
@@ -115,7 +137,7 @@ mkdir -p ~/.config/k2-mcp
 
 From an agent, set `K2_NTFY` in that file or the MCP server's environment and use the tools instead:
 
-- `alerts("on")` starts `k2-watch` in the background for the current or next print. It
+- `alerts("on")` starts `k2-mcp watch` in the background for the current or next print. It
   outlives the agent session, stops when the print ends, and (on Linux, `keep_awake=True`)
   keeps the computer from sleeping until then. `alerts("status")` shows the latest events,
   `alerts("off")` stops it.

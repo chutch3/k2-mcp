@@ -1,1 +1,1 @@
-"""K2 MCP server and k2-watch event streamer for a Creality K2 via Moonraker."""
+"""K2 MCP server, with status, watch and snap subcommands, for a Creality K2 via Moonraker."""

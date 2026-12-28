@@ -1,12 +1,12 @@
-"""k2-snap: look at the K2 camera from a terminal.
+"""k2-mcp snap: look at the K2 camera from a terminal.
 
-  k2-snap                 # colour preview right in the terminal (half-block characters)
-  k2-snap --zoom 2        # same, cropped 2x around the bed centre (--cx/--cy to move)
-  k2-snap --open          # save a JPEG and open it in the desktop image viewer
-  k2-snap --live          # open the live video in the browser (go2rtc page, localhost only)
+  k2-mcp snap                 # colour preview right in the terminal (half-block characters)
+  k2-mcp snap --zoom 2        # same, cropped 2x around the bed centre (--cx/--cy to move)
+  k2-mcp snap --open          # save a JPEG and open it in the desktop image viewer
+  k2-mcp snap --live          # open the live video in the browser (go2rtc page, localhost only)
 
 Inside Claude Code, prefix with "!" to run it in the session:
-  ! uv run --directory /path/to/k2-mcp k2-snap
+  ! uv run --directory /path/to/k2-mcp k2-mcp snap
 """
 
 import argparse
@@ -59,8 +59,10 @@ async def ensure_bridge() -> bool:
     return not isinstance(res, str)
 
 
-def main() -> None:
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(
+        prog="k2-mcp snap", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     p.add_argument("--zoom", type=float, default=1.0)
     p.add_argument("--cx", type=float, default=0.5)
     p.add_argument("--cy", type=float, default=0.5)
@@ -71,7 +73,7 @@ def main() -> None:
     g.add_argument("--open", action="store_true", help="save a JPEG and open it in the image viewer")
     g.add_argument("--live", action="store_true", help="open the live stream in the browser")
     g.add_argument("--save", metavar="PATH", help="just save the JPEG to PATH")
-    args = p.parse_args()
+    args = p.parse_args(argv)
 
     if args.live:
         if not asyncio.run(ensure_bridge()):
