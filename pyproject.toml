@@ -1,6 +1,6 @@
 [project]
 name = "k2-mcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "MCP server and event watcher for a Creality K2 (+CFS) via Moonraker"
 requires-python = ">=3.12"
 dependencies = [
