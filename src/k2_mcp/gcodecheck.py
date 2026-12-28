@@ -8,7 +8,7 @@ import math
 import re
 from pathlib import Path
 
-from k2_mcp import calibration
+from k2_mcp import calibration, cfs
 
 SETTING = re.compile(r"^; ([\w \[\]()]+?) = (.*)$")
 AXIS = re.compile(r"([XYZE])(-?[\d.]+)")
@@ -83,6 +83,10 @@ def used_slots(cfg: dict[str, str], tools: list[int] | None = None) -> list[int]
     return [i for i, g in enumerate(grams) if g > 0] or sorted(set(tools or []))
 
 
+def _known(lst: list[str], i: int) -> str:
+    return lst[i] if i < len(lst) else ""
+
+
 def presets(cfg: dict[str, str]) -> list[str]:
     """Filament preset name per slot; names may contain commas or semicolons inside their quotes."""
     return calibration.names(cfg.get("filament_settings_id", ""))
@@ -107,9 +111,16 @@ def _size_line(cfg: dict[str, str], i: int) -> str:
     return ", ".join(parts)
 
 
-def check(path: Path, records: dict[str, dict] | None = None, note: str = "") -> str:
+def check(
+    path: Path,
+    records: dict[str, dict] | None = None,
+    note: str = "",
+    loaded: tuple[dict, dict] | None = None,
+) -> str:
     """Summary of a slice; with `records` (calibration.load()) also how it compares to calibration.
-    `note` is added to the warnings, e.g. that some calibration entries couldn't be read."""
+    `note` is added to the warnings, e.g. that some calibration entries couldn't be read.
+    `loaded` (Moonraker's box and filament_rack) also checks each tool against what its CFS slot
+    holds."""
     cfg: dict[str, str] = {}
     tools: list[int] = []
     objs: dict[str, _Obj] = {}
@@ -210,9 +221,32 @@ def check(path: Path, records: dict[str, dict] | None = None, note: str = "") ->
     if first_tool_line is not None:
         tool_note += f" (starts with T{tools[0]}; remove that line to print from the spool holder)"
     out.append(tool_note)
+    cfs_warnings: list[str] = []
+    if loaded is not None:
+        box, rack = loaded
+        colours = _slots(cfg.get("filament_colour", ""))
+        if not cfs.has_cfs(box):
+            out.append("CFS: none connected, so it prints from the spool holder")
+        else:
+            have = {s["slot"]: s for s in cfs.slots(box, rack)}
+            parts = []
+            for i in used:
+                tnn = cfs.tool_slot(i, box)
+                s = have.get(tnn)
+                if s is None:
+                    held = "nothing (no such unit)"
+                else:
+                    held = f"{s['material'] or '?'} {s['colour']}" if s["colour"] else "nothing (empty)"
+                parts.append(f"T{i} → {tnn} holds {held}")
+            out.append("CFS: " + "; ".join(parts))
+        for level, text in cfs.compare([(i, _known(types, i), _known(colours, i)) for i in used], box, rack):
+            if level == "warn":
+                cfs_warnings.append(text)
+            else:
+                out.append(f"note: {text}")
 
     reaches = _brims(objs, brim)
-    warnings = []
+    warnings = list(cfs_warnings)
     if objs:
         out.append(f"objects ({len(objs)}):")
     for name, o in objs.items():

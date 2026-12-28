@@ -31,7 +31,7 @@ to localhost only. The `snapshot` tool starts the bridge when it's needed.
 
 | tool | what it does |
 |---|---|
-| `status` | state, file, progress, layer (from the printer), time left, temperatures, CFS slot colours, error flags |
+| `status` | state, file, progress, layer (from the printer), time left, temperatures, CFS slot colours and materials (up to 4 units) or the spool holder, error flags |
 | `wait` | block until `hot` (heaters at target), `bed_soaked`, `first_layer`, `paused`, `done` or any change; returns early on errors |
 | `heat`, `move_bed` | set bed/nozzle targets (bounded); move the bed when idle |
 | `move`, `extrude` | move the toolhead to a named spot or X/Y within the axis limits; push or retract filament through a hot nozzle |
@@ -39,7 +39,7 @@ to localhost only. The `snapshot` tool starts the bridge when it's needed.
 | `snapshot`, `light` | camera frame (optional zoom/crop; `inspect=True` brings the bed up into view after a print, see below); chamber light |
 | `timelapses`, `download_timelapse` | list and download the printer's own timelapse videos |
 | `files`, `upload`, `history` | G-code on the printer, upload (optionally start), past jobs |
-| `check_gcode` | read a local sliced file before printing: time, filament per CFS slot and temperatures, the settings that change part size (flow, fan, hole/contour/elephant-foot compensation, shrinkage), brim/supports, retraction, z-hop and wipe on loops, each part's base, height and brim, with warnings, including a filament that doesn't match its calibration; with `project=` the `.3mf` it came from, also the settings made on single parts and the presets the project stores |
+| `check_gcode` | read a local sliced file before printing: time, filament per CFS slot and temperatures, the settings that change part size (flow, fan, hole/contour/elephant-foot compensation, shrinkage), brim/supports, retraction, z-hop and wipe on loops, each part's base, height and brim, with warnings, including a filament that doesn't match its calibration, and (printer reachable) a tool whose CFS slot is missing, empty or holds another material; with `project=` the `.3mf` it came from, also the settings made on single parts and the presets the project stores |
 | `measure_gcode` | sizes a slice will print at one height: each part's outside there and overall, and its holes (round, hex across flats, or slot), after the slicer's compensation |
 | `calibration_math` | new flow ratio from a flow ratio pass, hole compensation from the tolerance test, with what the test's labels mean |
 | `calibration` | keep the settings each filament was calibrated to (flow ratio, fan, hole compensation, retraction, z-hop, ...) on this computer, so `check_gcode` can warn when a slice drifts from them |
@@ -75,7 +75,8 @@ stores (OrcaSlicer loads those when it opens the project, in place of your saved
 and scripts:
 
 ```sh
-uv run k2-mcp status                          # K2 ▕████████▋     ▏43% · L44/158 · 23m left · 245/70°C
+uv run k2-mcp status                          # K2 ▕████████▋     ▏43% · L44/158 · 23m left · 245/70°C · ▸■■■■
+uv run k2-mcp status --plain                  # slot letters instead of coloured blocks: ▸ABCD
 uv run k2-mcp status --json                   # the same as JSON
 uv run k2-mcp watch --until done --progress 25   # one line per event: first layer, pauses, errors, finish
 uv run k2-mcp snap                            # camera preview in the terminal
@@ -85,18 +86,25 @@ uv run k2-mcp snap --live                     # live video in the browser
 ### Progress in a status bar
 
 `k2-mcp status` prints one line and always exits 0. When the printer can't be reached it
-prints `K2 offline`, so anything that runs a command on a timer can show it. Some examples:
+prints `K2 offline`, so anything that runs a command on a timer can show it.
+
+At the end of the line each CFS slot is a block in its filament's colour (`□` when empty), one
+group of four per unit, or the spool holder's colour when there's no CFS. During a print `▸`
+marks the slot the file feeds from. The printer doesn't report which slot is loaded at other
+times, so nothing is marked then. The colours come from the CFS, so after swapping a spool by
+hand, set the slot on the touchscreen. The blocks use 24-bit colour codes; where those don't
+show (tmux status bars, `watch` without `-c`), use `--plain`. Some examples:
 
 ```sh
 # Claude Code: ~/.claude/settings.json
 "statusLine": {"type": "command", "command": "uv run --directory /path/to/k2-mcp k2-mcp status"}
 
 # tmux: ~/.tmux.conf
-set -g status-right '#(uv run --directory /path/to/k2-mcp k2-mcp status)'
+set -g status-right '#(uv run --directory /path/to/k2-mcp k2-mcp status --plain)'
 set -g status-interval 10
 
 # a spare terminal
-watch -n 10 uv run --directory /path/to/k2-mcp k2-mcp status
+watch -c -n 10 uv run --directory /path/to/k2-mcp k2-mcp status
 ```
 
 `k2-mcp watch` subscribes to Moonraker's websocket, so events arrive as they happen. It's

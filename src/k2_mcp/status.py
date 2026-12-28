@@ -4,6 +4,12 @@
   k2-mcp status --json    # the same facts as JSON, for scripts
   k2-mcp status --width 20
   k2-mcp status --fresh   # ask the printer for its layer count and time left now (about 2 s)
+  k2-mcp status --plain   # slot letters instead of coloured blocks, for terminals without colour
+
+After the progress it shows each CFS slot as a block in its filament's colour (□ when empty), one
+group of four per CFS unit, or the spool holder's colour when there is no CFS. During a print, ▸
+marks the slot the file feeds from; the printer doesn't report which slot is loaded otherwise, so
+outside a print nothing is marked.
 
 The printer's own layer count and time left take about 2 s to read, so they are kept for a
 minute (in $K2_STATE_DIR, default ~/.cache/k2-mcp); in between, the layer follows the nozzle
@@ -19,6 +25,9 @@ import json
 import sys
 import time
 from pathlib import Path
+from urllib.parse import quote
+
+from k2_mcp import cfs
 
 BLOCKS = " ▏▎▍▌▋▊▉█"
 OFFLINE = {"state": "offline"}
@@ -39,6 +48,24 @@ def short(seconds: float) -> str:
     return f"{m // 60}h{m % 60:02d}m" if m >= 60 else f"{m}m"
 
 
+def swatches(f: dict, plain: bool = False) -> str:
+    """The slots from facts() as coloured blocks, ▸ before the one in use: '▸■■■■ ■□■■'."""
+    groups: dict[int, list[str]] = {}
+    for x in f.get("cfs") or []:
+        mark = "▸" if x["slot"] == f.get("active") else ""
+        if plain:
+            cell = (x["slot"][2] if x["unit"] else "●") if x["colour"] else "·"
+        elif x["colour"]:
+            r, g, b = (int(x["colour"][i : i + 2], 16) for i in (1, 3, 5))
+            cell = f"\x1b[38;2;{r};{g};{b}m■\x1b[0m"
+        else:
+            cell = "□"
+        groups.setdefault(x["unit"], []).append(mark + cell)
+    # note: CFS units first, the spool holder (unit 0) last
+    order = sorted(groups, key=lambda u: u or 9)
+    return " ".join(("spool " if u == 0 else "") + "".join(groups[u]) for u in order)
+
+
 def facts(st: dict, cr_age: float = 0) -> dict:
     """What a status bar shows, from server._state(): state, file, progress, layer, time left, temps.
 
@@ -53,6 +80,11 @@ def facts(st: dict, cr_age: float = 0) -> dict:
     }
     if ps.get("message"):
         out["message"] = ps["message"]
+    found = cfs.slots(s.get("box"), s.get("filament_rack"))
+    if found:
+        out["cfs"] = [{k: x[k] for k in ("slot", "unit", "colour", "material")} for x in found]
+    if st.get("tool") is not None and ps.get("state") in ("printing", "paused"):
+        out["active"] = cfs.tool_slot(st["tool"], s.get("box"))
     if ps.get("filename"):
         out["file"] = ps["filename"]
         prog = s["virtual_sdcard"].get("progress", 0) or 0
@@ -68,7 +100,11 @@ def facts(st: dict, cr_age: float = 0) -> dict:
             if not lh and total and total > 1 and height and flh:
                 # note: Moonraker can't read a Creality_Print header; the layer count gives the height
                 lh = (height - flh) / (total - 1)
-            if lh and flh and z >= flh:
+            if total and cr.get("layer") == 0:
+                # note: the start routine (heating, purging, probing) moves Z well above the
+                # first layer, so the height would claim layers that haven't printed yet
+                out["layer"], out["layers"] = 0, total
+            elif lh and flh and z >= flh:
                 out["layer"] = round((z - flh) / lh) + 1
                 out["layers"] = total or (round((height - flh) / lh) + 1 if height else None)
                 if out["layers"]:
@@ -87,11 +123,16 @@ def facts(st: dict, cr_age: float = 0) -> dict:
     return out
 
 
-def line(f: dict, width: int = 14) -> str:
+def line(f: dict, width: int = 14, plain: bool = False) -> str:
     """One status-bar line from facts()."""
-    state = f["state"]
-    if state == "offline":
+    if f["state"] == "offline":
         return "K2 offline"
+    text, sw = _line(f, width), swatches(f, plain)
+    return f"{text} · {sw}" if sw else text
+
+
+def _line(f: dict, width: int) -> str:
+    state = f["state"]
     temps = f"{f['nozzle']}/{f['bed']}°C"
     if state in ("printing", "paused"):
         prog = f.get("progress", 0)
@@ -132,6 +173,33 @@ def _keep(path: Path, filename: str, cr: dict) -> None:
         pass
 
 
+TOOL_SCAN_BYTES = 256 * 1024
+
+
+async def _tool(path: Path, name: str, meta: dict) -> int | None:
+    """The first tool the printing file selects, read once from the printer and kept per file."""
+    try:
+        kept = json.loads(path.read_text())
+        if kept.get("file") == name:
+            return kept.get("tool")
+    except (OSError, ValueError, AttributeError):
+        pass
+    from k2_mcp import server
+
+    end = int(meta.get("gcode_start_byte") or 0) + TOOL_SCAN_BYTES
+    r = await server._req(
+        "GET", f"/server/files/gcodes/{quote(name)}", tries=1, timeout=5, headers={"Range": f"bytes=0-{end}"}
+    )
+    # note: a server that ignores Range sends the whole file; only the start is needed
+    tool = cfs.first_tool(r.content[: end + 1].decode(errors="replace"))
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"file": name, "tool": tool}))
+    except OSError:
+        pass
+    return tool
+
+
 async def _facts(fresh: bool = False) -> dict:
     # note: imported here so `k2-mcp status --help` works without the printer settings
     from k2_mcp import server
@@ -150,6 +218,12 @@ async def _facts(fresh: bool = False) -> dict:
                 st["cr"] = await asyncio.wait_for(server._cr(0), timeout=5)
                 if st["cr"]:
                     _keep(path, name, st["cr"])
+            try:
+                kept_tool = _tool(server.STATE_DIR / "status-tool.json", name, st["meta"])
+                st["tool"] = await asyncio.wait_for(kept_tool, timeout=5)
+            except Exception:  # noqa: BLE001
+                # note: the slot marker is optional; the rest of the line still shows
+                st["tool"] = None
         return facts(st, age)
     except Exception:  # noqa: BLE001
         # important: a status bar must never show a traceback; unreachable is just "offline"
@@ -165,6 +239,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument(
         "--fresh", action="store_true", help="ask the printer for its layer count and time left now"
     )
+    p.add_argument("--plain", action="store_true", help="slot letters instead of coloured blocks")
     args = p.parse_args(argv)
     f = asyncio.run(_facts(args.fresh))
-    sys.stdout.write((json.dumps(f) if args.json else line(f, max(args.width, 1))) + "\n")
+    sys.stdout.write((json.dumps(f) if args.json else line(f, max(args.width, 1), args.plain)) + "\n")
