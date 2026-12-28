@@ -135,3 +135,47 @@ def test_heat_home_refuses_z_with_hot_nozzle(monkeypatch, printer):
 def test_heat_home_skips_when_homed(printer):
     out = asyncio.run(server.heat(nozzle=245, home=True))
     assert printer == ["M104 S245"] and out.startswith("set:")
+
+
+def test_heat_hot_home_wipes_then_homes(monkeypatch, printer):
+    monkeypatch.setattr(server, "_idle_state", idle(homed="", nozzle=245))
+    out = asyncio.run(server.heat(nozzle=245, home=True, hot_home=True))
+    assert printer == ["G28 X Y", "BOX_GO_TO_EXTRUDE_POS\nBOX_NOZZLE_CLEAN", "G28 Z", "M104 S245"]
+    assert out.startswith("wiped the nozzle and homed hot, then set:")
+
+
+def test_heat_hot_home_still_homes_when_the_wipe_fails(monkeypatch, printer):
+    monkeypatch.setattr(server, "_idle_state", idle(homed="xy", nozzle=245))
+
+    async def gcode(script: str, wait: float = 120) -> str:
+        printer.append(script)
+        if script.startswith("BOX_"):
+            raise RuntimeError("no box")
+        return "ok"
+
+    monkeypatch.setattr(server, "_gcode", gcode)
+    out = asyncio.run(server.heat(nozzle=245, home=True, hot_home=True))
+    assert printer[-2:] == ["G28 Z", "M104 S245"]
+    assert "the nozzle wipe failed" in out
+
+
+def test_extrude_raise_bed_hot_home(monkeypatch, printer):
+    monkeypatch.setattr(server, "_idle_state", idle(homed="xy"))
+
+    async def query(*objs):
+        return {
+            "filament_switch_sensor filament_sensor": {"filament_detected": True},
+            "toolhead": {"position": [0, 0, 5, 0], "homed_axes": "xyz"},
+        }
+
+    monkeypatch.setattr(server, "_query", query)
+    asyncio.run(server.extrude(50, 2, photo=True, raise_bed=True, hot_home=True))
+    assert printer[:2] == ["BOX_GO_TO_EXTRUDE_POS\nBOX_NOZZLE_CLEAN", "G28 Z"]
+    assert printer[2] == "G90\nG1 X127.5 Y129.5 F3000\nG1 Z30 F600\nM400"
+
+
+def test_extrude_raise_bed_hot_refusal_mentions_hot_home(monkeypatch, printer):
+    monkeypatch.setattr(server, "_idle_state", idle(homed="xy"))
+    out = asyncio.run(server.extrude(50, 2, photo=True, raise_bed=True))
+    assert "hot_home=True" in out and "without raise_bed" in out
+    assert printer == []

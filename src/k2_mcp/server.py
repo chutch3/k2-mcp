@@ -687,6 +687,7 @@ async def heat(
     wait: bool = False,
     timeout_min: float = 10,
     home: bool = False,
+    hot_home: bool = False,
 ) -> str:
     """Set bed and/or nozzle target °C (0 = off). wait=True then blocks until every heater with a
     target is within 1 °C of it (at most timeout_min), as wait(until='hot') does; for a soaked bed
@@ -694,8 +695,10 @@ async def heat(
     home=True first homes any axis that isn't homed, while the nozzle is still below 150°C (a hot,
     oozing tip throws off the K2's Z probe), so later move, move_bed and raise_bed calls just
     work. Start hands-on work with it: the head travels fast and the bed rises to the nozzle, so
-    only pass it once the user's hands are clear of the printer."""
-    out = await _set_heat(bed, nozzle, home)
+    only pass it once the user's hands are clear of the printer. hot_home=True, only after the
+    user accepts it, homes Z with a hotter nozzle anyway: it is wiped at the purge spot first,
+    and the home may be slightly less accurate or leave a small blob on the plate."""
+    out = await _set_heat(bed, nozzle, home, hot_home)
     if not wait or out.startswith(("refused", "nothing")) or not (bed or nozzle):
         return out
     # note: waits outside _lock, so turning a heater off or cancelling still goes through meanwhile
@@ -703,7 +706,9 @@ async def heat(
 
 
 @_serial
-async def _set_heat(bed: float | None, nozzle: float | None, home: bool = False) -> str:
+async def _set_heat(
+    bed: float | None, nozzle: float | None, home: bool = False, hot_home: bool = False
+) -> str:
     cmds = []
     if bed is not None:
         if not 0 <= bed <= MAX_BED:
@@ -720,33 +725,45 @@ async def _set_heat(bed: float | None, nozzle: float | None, home: bool = False)
         st, refusal = await _idle_state()
         if refusal:
             return refusal
-        if home and (why := await _home_cool(st)) is not None:
-            if why.startswith(("refused", "homing")):
+        if home:
+            why, homed = await _home_missing(st, "xyz", hot_home)
+            if why:
                 return why
-            homed = why
     await _gcode("\n".join(cmds))
     return homed + "set: " + ", ".join(cmds) + "\n" + _format(await _state(cr_age=None))
 
 
-async def _home_cool(st: dict) -> str | None:
-    """Home whatever isn't homed, refusing Z with a hot nozzle; None when nothing needed it."""
+async def _home_missing(st: dict, need: str, hot_home: bool) -> tuple[str | None, str]:
+    """Home the axes in `need` that aren't homed: (refusal, note such as "homed, then ").
+    Z with a nozzle at or above MOISTURE_HOME_MAX_C needs hot_home; the nozzle is wiped first."""
     th = st["s"]["toolhead"]
-    missing = {"x", "y", "z"} - set(th.get("homed_axes", ""))
+    missing = set(need) - set(th.get("homed_axes", ""))
     if not missing:
-        return None
+        return None, ""
     if st["ps"]["state"] in ("printing", "paused"):
-        return "refused: a print is active"
-    if "z" in missing:
-        hot = st["s"]["extruder"]["temperature"]
-        if hot >= MOISTURE_HOME_MAX_C:
-            return f"refused: Z isn't homed and {HOT_HOME.format(hot=hot)}"
-    axes = "" if "z" in missing else "X Y"
+        return "refused: a print is active", ""
+    note = "homed"
+    hot = st["s"]["extruder"]["temperature"]
     try:
-        if await _gcode(f"G28 {axes}".strip(), 180) is None:
-            return "homing was still running after 3 minutes; check the printer"
+        if "z" in missing and hot >= MOISTURE_HOME_MAX_C:
+            if not hot_home:
+                return f"refused: Z isn't homed and {HOT_HOME.format(hot=hot)}", ""
+            # note: the wipe travels to the purge spot, so X and Y have to be homed for it
+            if missing & {"x", "y"}:
+                if await _gcode("G28 X Y", 180) is None:
+                    return "homing X and Y was still running after 3 minutes; check the printer", ""
+                missing -= {"x", "y"}
+            try:
+                done = await _gcode("BOX_GO_TO_EXTRUDE_POS\nBOX_NOZZLE_CLEAN", 120)
+                note = "wiped the nozzle and homed hot" if done is not None else "homed hot"
+            except RuntimeError as e:
+                note = f"homed hot (the nozzle wipe failed: {e})"
+        cmd = "G28 Z" if missing == {"z"} else "G28" if "z" in missing else "G28 X Y"
+        if await _gcode(cmd, 180) is None:
+            return "homing was still running after 3 minutes; check the printer", ""
     except RuntimeError as e:
-        return f"refused: homing failed ({e})"
-    return "homed, then "
+        return f"refused: homing failed ({e})", ""
+    return None, note + ", then "
 
 
 HOME_HINT = "pass home=True to home first (the head moves fast, so hands out of the printer)"
@@ -855,7 +872,7 @@ MAX_EXTRUDE_MM, MAX_EXTRUDE_SPEED = 100, 5
 @mcp.tool()
 @_serial
 async def extrude(
-    mm: float, speed: float = 1, photo: bool = False, raise_bed: bool = False
+    mm: float, speed: float = 1, photo: bool = False, raise_bed: bool = False, hot_home: bool = False
 ) -> list[Image | str] | str:
     """Push filament through a hot nozzle (negative mm retracts), e.g. to purge or clear a clog.
     Only when no print or screen routine is running and the nozzle is at its target.
@@ -864,8 +881,8 @@ async def extrude(
     the strand is cooled with the part fan and photographed (whole frame and close-up) and left
     hanging; the heater stays on. raise_bed=True (photo only, once the user confirms the bed is
     empty) brings the bed 30 mm under the nozzle first so the strand coils on the lit plate, and
-    lowers it afterwards; with Z not homed that needs the nozzle below 150°C, so pass it before
-    heating or home Z first."""
+    lowers it afterwards; with Z not homed that needs the nozzle below 150°C (heat(home=True)
+    before heating avoids it), or hot_home=True once the user accepts homing hot (see heat)."""
     if not 0 < abs(mm) <= MAX_EXTRUDE_MM:
         return f"refused: mm must be non-zero and between -{MAX_EXTRUDE_MM} and {MAX_EXTRUDE_MM}"
     if not 0 < speed <= MAX_EXTRUDE_SPEED:
@@ -888,7 +905,7 @@ async def extrude(
             "(wait(until='hot'))"
         )
     if photo:
-        return await _strand_test(ex["target"], mm, speed, raise_bed, False, False, FLOW_GUIDE)
+        return await _strand_test(ex["target"], mm, speed, raise_bed, False, False, FLOW_GUIDE, hot_home)
     script = (
         f"SAVE_GCODE_STATE NAME=k2mcp_extrude\nM83\nG1 E{mm:g} F{speed * 60:g}\nM400\n"
         "RESTORE_GCODE_STATE NAME=k2mcp_extrude"
@@ -1015,8 +1032,9 @@ MOISTURE_MAX_MM, MOISTURE_MIN_C = 100, 180
 # K2's bed probe; without a known Z to return to, the bed goes back down to MOISTURE_PARK_Z
 MOISTURE_BED_Z, MOISTURE_HOME_MAX_C, MOISTURE_PARK_Z = 30.0, 150.0, 100.0
 HOT_HOME = (
-    "the nozzle is at {hot:.0f}°C; homing Z needs it below 150°C. Turn the heater off, let it "
-    "cool, then heat(..., home=True) homes first and heats after"
+    "the nozzle is at {hot:.0f}°C: homing Z this hot may leave a blob on the plate and home "
+    "slightly less accurately. Ask the user: pass hot_home=True if they accept (the nozzle is "
+    "wiped first), or turn the heater off, let it cool below 150°C, then heat(..., home=True)"
 )
 MOISTURE_GUIDE = (
     "Listen: popping, crackling or hissing while it came out means the filament is wet. "
@@ -1064,6 +1082,7 @@ async def moisture_test(
     speed: float = 2,
     clean: bool = True,
     raise_bed: bool = False,
+    hot_home: bool = False,
 ) -> list[Image | str] | str:
     """Check whether the loaded filament is wet: heats to its print temperature, moves the nozzle
     to the bed centre where the camera sees it, slowly pushes out a test strand, cools it with the
@@ -1074,7 +1093,8 @@ async def moisture_test(
     to the toolhead. Tell the user first so they can listen at the nozzle.
     raise_bed=True, only once the user confirms the bed is empty, brings the bed up to
     30 mm under the nozzle so the strand lands on the plate where it shows up better, and moves it
-    back down afterwards. If Z isn't homed it homes Z first, which needs the nozzle below 150°C."""
+    back down afterwards. If Z isn't homed it homes Z first, which needs the nozzle below 150°C
+    or hot_home=True once the user accepts homing hot (see heat)."""
     if not 0 < mm <= MOISTURE_MAX_MM:
         return f"refused: mm must be above 0 and at most {MOISTURE_MAX_MM}"
     if not 0 < speed <= MAX_EXTRUDE_SPEED:
@@ -1085,11 +1105,18 @@ async def moisture_test(
     if not MOISTURE_MIN_C <= temp <= MAX_NOZZLE:
         return f"refused: nozzle must be {MOISTURE_MIN_C}–{MAX_NOZZLE}°C"
     async with _lock:
-        return await _strand_test(temp, mm, speed, raise_bed, clean, True, MOISTURE_GUIDE)
+        return await _strand_test(temp, mm, speed, raise_bed, clean, True, MOISTURE_GUIDE, hot_home)
 
 
 async def _strand_test(
-    temp: float, mm: float, speed: float, raise_bed: bool, clean: bool, heater_off: bool, guide: str
+    temp: float,
+    mm: float,
+    speed: float,
+    raise_bed: bool,
+    clean: bool,
+    heater_off: bool,
+    guide: str,
+    hot_home: bool = False,
 ) -> list[Image | str] | str:
     """Push a strand out at the bed centre, cool and photograph it, then tidy up. Needs _lock."""
     st, refusal = await _idle_state()
@@ -1110,14 +1137,9 @@ async def _strand_test(
     if raise_bed:
         z_homed = "z" in th.get("homed_axes", "")
         if not z_homed:
-            hot = st["s"]["extruder"]["temperature"]
-            if hot >= MOISTURE_HOME_MAX_C:
-                return f"refused: Z isn't homed and {HOT_HOME.format(hot=hot)}, or run without raise_bed"
-            try:
-                if await _gcode("G28 Z", 180) is None:
-                    return "Z homing was still running after 3 minutes; check the printer"
-            except RuntimeError as e:
-                return f"refused: homing Z failed ({e})"
+            why, _ = await _home_missing(st, "z", hot_home)
+            if why:
+                return why + (", or run without raise_bed" if "Z isn't homed" in why else "")
             th = (await _query("toolhead"))["toolhead"]
         z_now = th["position"][2]
         bed_back = z_now if z_homed else max(z_now, MOISTURE_PARK_Z)
