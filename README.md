@@ -75,8 +75,8 @@ stores (OrcaSlicer loads those when it opens the project, in place of your saved
 and scripts:
 
 ```sh
-uv run k2-mcp status                          # K2 ▕████████▋     ▏43% · L44/158 · 23m left · 245/70°C · ▸■■■■
-uv run k2-mcp status --plain                  # slot letters instead of coloured blocks: ▸ABCD
+uv run k2-mcp status                          # K2 ▕████████▋     ▏43% · L44/158 · 23m left · 245/70°C · ▸ PLA  PETG ...
+uv run k2-mcp status --plain                  # the slots as text: ▸A:PLA B:PETG C:- D:PLA
 uv run k2-mcp status --json                   # the same as JSON
 uv run k2-mcp watch --until done --progress 25   # one line per event: first layer, pauses, errors, finish
 uv run k2-mcp snap                            # camera preview in the terminal
@@ -88,12 +88,14 @@ uv run k2-mcp snap --live                     # live video in the browser
 `k2-mcp status` prints one line and always exits 0. When the printer can't be reached it
 prints `K2 offline`, so anything that runs a command on a timer can show it.
 
-At the end of the line each CFS slot is a block in its filament's colour (`□` when empty), one
-group of four per unit, or the spool holder's colour when there's no CFS. During a print `▸`
-marks the slot the file feeds from. The printer doesn't report which slot is loaded at other
-times, so nothing is marked then. The colours come from the CFS, so after swapping a spool by
-hand, set the slot on the touchscreen. The blocks use 24-bit colour codes; where those don't
-show (tmux status bars, `watch` without `-c`), use `--plain`. Some examples:
+At the end of the line each CFS slot is a block in its filament's colour with the material written
+on it (dimmed with `-` when empty). With two CFS units the names shrink to 4 letters, and with
+three or four (up to 16 slots) the blocks are colour only, except the slot in use, which keeps its
+full name. With no CFS it shows the spool holder, if its colour is set on the touchscreen. During a
+print `▸` marks the slot the file feeds from. The printer doesn't report which slot is loaded at
+other times, so nothing is marked then. The colours and materials come from the CFS, so after
+swapping a spool by hand, set the slot on the touchscreen. The blocks use 24-bit colour codes; where
+those don't show (tmux status bars, `watch` without `-c`), use `--plain`. Some examples:
 
 ```sh
 # Claude Code: ~/.claude/settings.json

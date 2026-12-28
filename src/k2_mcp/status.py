@@ -4,10 +4,11 @@
   k2-mcp status --json    # the same facts as JSON, for scripts
   k2-mcp status --width 20
   k2-mcp status --fresh   # ask the printer for its layer count and time left now (about 2 s)
-  k2-mcp status --plain   # slot letters instead of coloured blocks, for terminals without colour
+  k2-mcp status --plain   # A:PLA B:PETG ... instead of coloured blocks, for terminals without colour
 
-After the progress it shows each CFS slot as a block in its filament's colour (□ when empty), one
-group of four per CFS unit, or the spool holder's colour when there is no CFS. During a print, ▸
+After the progress it shows each CFS slot as a block in its filament's colour with the material
+written on it (dimmed and marked - when empty), one group of four per CFS unit, or the spool
+holder when there is no CFS. During a print, ▸
 marks the slot the file feeds from; the printer doesn't report which slot is loaded otherwise, so
 outside a print nothing is marked.
 
@@ -48,22 +49,60 @@ def short(seconds: float) -> str:
     return f"{m // 60}h{m % 60:02d}m" if m >= 60 else f"{m}m"
 
 
+# note: label width by how many slots share the line, so 16 slots still fit a status bar
+LABEL_WIDTHS = ((5, 7), (8, 4))
+
+
+def _width(count: int) -> int:
+    """Label width for a line of `count` slots: 7 for one CFS, 4 for two, 0 (colour only) above."""
+    return next((w for n, w in LABEL_WIDTHS if count <= n), 0)
+
+
+def _label(x: dict, width: int = 7) -> str:
+    """What a slot's block says: its material cut to width, or 'spool' for the holder."""
+    if not x["unit"]:
+        return (x["material"] or "spool")[: max(width, 5)]
+    m = x["material"] or "?"
+    return ("?" if m == "unknown material" else m)[:width]
+
+
 def swatches(f: dict, plain: bool = False) -> str:
-    """The slots from facts() as coloured blocks, ▸ before the one in use: '▸■■■■ ■□■■'."""
+    """The slots from facts() as blocks in each filament's colour with its material written on them,
+    ▸ before the one in use. Plain: 'A:PLA ▸B:PETG C:- D:PLA'."""
     groups: dict[int, list[str]] = {}
-    for x in f.get("cfs") or []:
-        mark = "▸" if x["slot"] == f.get("active") else ""
+    found = f.get("cfs") or []
+    width = _width(len(found))
+    for x in found:
+        active = x["slot"] == f.get("active")
+        mark = "▸" if active else ""
+        # note: the slot in use keeps its full name even when the others shrink to colour
+        w = 7 if active else width
+        name = x["slot"][2] if x["unit"] else "spool"
         if plain:
-            cell = (x["slot"][2] if x["unit"] else "●") if x["colour"] else "·"
+            if not x["unit"]:
+                cell = f"spool:{x['material'] or 'set'}" if x["colour"] else "spool:-"
+            else:
+                if not w:
+                    cell = name if x["colour"] else "-"
+                else:
+                    cell = f"{name}:{_label(x, w)}" if x["colour"] else f"{name}:-"
         elif x["colour"]:
             r, g, b = (int(x["colour"][i : i + 2], 16) for i in (1, 3, 5))
-            cell = f"\x1b[38;2;{r};{g};{b}m■\x1b[0m"
+            # note: dark text on light filament, light text on dark, by perceived brightness
+            fg = "0;0;0" if 0.299 * r + 0.587 * g + 0.114 * b > 140 else "255;255;255"
+            text = _label(x, w) if w else ""
+            cell = (
+                f"\x1b[48;2;{r};{g};{b}m\x1b[38;2;{fg}m {text} \x1b[0m"
+                if text
+                else f"\x1b[48;2;{r};{g};{b}m  \x1b[0m"
+            )
         else:
-            cell = "□"
+            cell = f"\x1b[2m {name} - \x1b[0m" if w else "\x1b[2m··\x1b[0m"
         groups.setdefault(x["unit"], []).append(mark + cell)
     # note: CFS units first, the spool holder (unit 0) last
     order = sorted(groups, key=lambda u: u or 9)
-    return " ".join(("spool " if u == 0 else "") + "".join(groups[u]) for u in order)
+    sep = "" if plain and not width else " "
+    return "  ".join(sep.join(groups[u]) for u in order)
 
 
 def facts(st: dict, cr_age: float = 0) -> dict:

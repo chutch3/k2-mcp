@@ -120,17 +120,21 @@ def test_status_line_shows_slots_and_marks_the_one_printing():
     }
     f = status.facts(st)
     assert f["active"] == "T1B"
-    assert status.swatches(f, plain=True) == "A▸B·D"
+    assert status.swatches(f, plain=True) == "A:PLA ▸B:PLA C:- D:PETG-CF"
     coloured = status.swatches(f)
-    assert coloured.count("■") == 3 and "□" in coloured and "\x1b[38;2;255;240;20m" in coloured
-    assert status.line(f, plain=True).endswith("220/60°C · A▸B·D")
+    # note: light yellow gets dark text, the empty slot is dimmed
+    assert "\x1b[48;2;255;240;20m\x1b[38;2;0;0;0m PLA \x1b[0m" in coloured
+    assert "▸\x1b[48;2;244;224;118m" in coloured and "\x1b[2m C - \x1b[0m" in coloured
+    assert status.line(f, plain=True).endswith("220/60°C · A:PLA ▸B:PLA C:- D:PETG-CF")
     st["ps"]["state"] = "standby"
     assert "active" not in status.facts(st)
 
 
 def test_status_line_groups_units_and_shows_the_spool_holder():
     f = {"cfs": cfs.slots(box(unit(["0ff0000"] * 4), unit(["0ff0000"] * 4)), {"color_value": "0112233"})}
-    assert status.swatches(f, plain=True) == "ABCD ABCD spool ●"
+    assert status.swatches(f, plain=True) == "ABCD  ABCD  spool:set"
+    dark = status.swatches({"cfs": [{"slot": "T1A", "unit": 1, "colour": "#202020", "material": "PETG-CF"}]})
+    assert "\x1b[38;2;255;255;255m PETG-CF " in dark
 
 
 def test_start_routine_shows_layer_zero_not_the_purge_height():
@@ -164,3 +168,20 @@ def test_printing_files_first_tool_is_read_once_per_file(tmp_path, monkeypatch):
     assert asyncio.run(status._tool(keep, "my case.gcode", {"gcode_start_byte": 100})) == 2
     assert asyncio.run(status._tool(keep, "my case.gcode", {})) == 2
     assert calls == [("/server/files/gcodes/my%20case.gcode", f"bytes=0-{100 + status.TOOL_SCAN_BYTES}")]
+
+
+def test_sixteen_slots_shrink_to_colour_but_keep_the_one_in_use_named():
+    b = box(*[unit(["0ff0000", "00000ff", "-1", "0ffffff"]) for _ in range(4)], materials={"T1B": "PETG-CF"})
+    f = {"cfs": cfs.slots(b), "active": "T1B"}
+    assert status.swatches(f, plain=True) == "A▸B:PETG-CF-D  AB-D  AB-D  AB-D"
+    coloured = status.swatches(f)
+    assert " PETG-CF " in coloured and coloured.count("\x1b[48;2;255;0;0m  \x1b[0m") == 4
+    two = {"cfs": cfs.slots(box(unit(["0ff0000"] * 4), unit(["0ff0000"] * 4), materials={"T1A": "PETG-CF"}))}
+    assert status.swatches(two, plain=True).startswith("A:PETG B:? ")
+
+
+def test_no_cfs_shows_the_spool_holder_or_nothing():
+    holder = {"cfs": cfs.slots({}, {"color_value": "0112233", "material_type": "000001"})}
+    assert status.swatches(holder, plain=True) == "spool:set"
+    assert "\x1b[48;2;17;34;51m" in status.swatches(holder)
+    assert status.swatches({"cfs": cfs.slots({}, {"color_value": "-1", "material_type": "-1"})}) == ""
