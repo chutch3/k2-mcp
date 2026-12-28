@@ -110,3 +110,28 @@ def test_heat_wait_skipped_when_turning_off(monkeypatch, printer):
     monkeypatch.setattr(server, "_wait_for", fake_wait)
     out = asyncio.run(server.heat(nozzle=0, wait=True))
     assert out.startswith("set: M104 S0")
+
+
+def test_heat_home_homes_cold_printer_then_heats(monkeypatch, printer):
+    monkeypatch.setattr(server, "_idle_state", idle(homed="", nozzle=20, target=0))
+    out = asyncio.run(server.heat(nozzle=245, home=True))
+    assert printer == ["G28", "M104 S245"]
+    assert out.startswith("homed, then set: M104 S245")
+
+
+def test_heat_home_xy_only_is_fine_hot(monkeypatch, printer):
+    monkeypatch.setattr(server, "_idle_state", idle(homed="z", nozzle=245))
+    asyncio.run(server.heat(nozzle=245, home=True))
+    assert printer == ["G28 X Y", "M104 S245"]
+
+
+def test_heat_home_refuses_z_with_hot_nozzle(monkeypatch, printer):
+    monkeypatch.setattr(server, "_idle_state", idle(homed="xy", nozzle=200))
+    out = asyncio.run(server.heat(nozzle=245, home=True))
+    assert out.startswith("refused: Z isn't homed") and "home=True" in out
+    assert printer == []
+
+
+def test_heat_home_skips_when_homed(printer):
+    out = asyncio.run(server.heat(nozzle=245, home=True))
+    assert printer == ["M104 S245"] and out.startswith("set:")
