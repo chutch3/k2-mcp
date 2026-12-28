@@ -110,3 +110,47 @@ def test_sibling_match_needs_exactly_one_and_no_generic_parent():
     assert calib.find(two, "PETG CF @System", "") is None
     generic = {"Brand Y PLA @K2": calib.stamp({"flow_ratio": 0.95}, parent="Generic PLA @System")}
     assert calib.find(generic, "Brand X PLA @K2", "Generic PLA @System") is None
+
+
+TRAVEL = {
+    "retraction_length": "0.8",
+    "z_hop": "0.2",
+    "z_hop_types": "Slope Lift",
+    "wipe_on_loops": "1",
+    "filament_retraction_length": "nil,nil",
+    "filament_z_hop": "nil,nil",
+    "filament_z_hop_types": "nil,nil",
+}
+
+
+def test_travel_settings_come_from_the_printer_unless_the_filament_overrides_them(gcode):
+    cfg = settings(gcode(**TRAVEL))
+    a = calib.slot_values(cfg, 0)
+    assert (a["retraction"], a["z_hop"], a["z_hop_type"], a["wipe_on_loops"]) == (0.8, 0.2, "Slope Lift", 1)
+    cfg = settings(
+        gcode(
+            **{**TRAVEL, "filament_retraction_length": "nil,1.2", "filament_z_hop_types": "nil,Spiral Lift"}
+        )
+    )
+    b = calib.slot_values(cfg, 1)
+    assert b["retraction"] == 1.2 and b["z_hop_type"] == "Spiral Lift"
+    assert calib.slot_values(cfg, 0)["retraction"] == 0.8
+
+
+def test_a_project_bringing_back_old_travel_settings_is_caught(gcode):
+    recs = {"PETG CF @K2": calib.stamp({"z_hop": 0.2, "z_hop_type": "Slope Lift", "wipe_on_loops": 1})}
+    old = {**TRAVEL, "z_hop": "0.4", "z_hop_types": "Auto Lift", "wipe_on_loops": "0"}
+    out = check(gcode(**old), recs)
+    assert "travel: retraction 0.8 mm | z-hop 0.4 mm | z-hop type Auto Lift | wipe on loops off" in out
+    assert "z-hop 0.4 mm (calibrated 0.2)" in out
+    assert "z-hop type Auto Lift (calibrated Slope Lift)" in out
+    assert "wipe on loops off (calibrated on)" in out
+    assert "differs from calibration" not in check(gcode(**TRAVEL), recs)
+
+
+def test_text_values_survive_a_save_and_unknown_choices_are_dropped(tmp_path):
+    path = tmp_path / "cal.json"
+    calib.save({"X": calib.stamp({"z_hop_type": "Slope Lift", "wipe_on_loops": 0})}, path)
+    assert calib.load(path)["X"]["values"] == {"z_hop_type": "Slope Lift", "wipe_on_loops": 0}
+    calib.save({"X": calib.stamp({"z_hop_type": "Sideways", "z_hop": "0.2"})}, path)
+    assert calib.load(path)["X"]["values"] == {"z_hop": 0.2}
