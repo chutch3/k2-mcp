@@ -138,6 +138,29 @@ into the CFS, so it's only logged (`filament unloaded`), not sent.
 
 For a self-hosted ntfy server with access control, set `K2_NTFY_TOKEN` to an access token.
 
+The quickest setup on Android is `alerts("setup")` from the agent, or `k2-mcp ntfy-setup` in a
+terminal. The first time it makes a random topic, saves it in the private settings file below,
+and opens an image with its QR code: scan it with your phone's camera to open the ntfy app on that
+topic and subscribe. Later runs reuse the same topic and show the same code, for another phone or
+a reinstall (`new_topic=True` / `--new` makes a new one). It never prints the topic, so it stays
+out of logs and agent sessions; delete the image once scanned. The MCP server uses the topic
+straight away; `--server` picks a self-hosted server and `--terminal` draws the code in your
+terminal instead.
+
+While `k2-mcp watch` runs, every alert gets **Status** and **Snapshot** buttons, and you can also
+publish to the same topic from the ntfy app:
+
+| Message | Reply |
+|---|---|
+| `status` | progress, layer, time left, temperatures, CFS slots |
+| `snapshot` (or `photo`) | the same, with a camera photo |
+| `help` (or `?`) | the list of commands |
+
+Anything else is ignored, and so are the watcher's own messages (they all have a title). Commands
+are read-only: nothing sent to the topic can move, heat, pause or stop the printer, since on the
+public server anyone who learns the topic can publish to it. The watcher answers at most one
+command every 10 s and ignores commands more than 2 minutes old.
+
 To keep the topic out of shell history and agent commands, put it in a private settings file
 instead. `k2-mcp watch` and the MCP server read `K2_*` lines from `~/.config/k2-mcp/env` (or
 `$K2_CONFIG_DIR/env`); variables already set in the environment win, and the file is ignored

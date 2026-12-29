@@ -4,6 +4,7 @@
   k2-mcp status           # the printer's progress in one line, for status bars
   k2-mcp watch            # stream print events, optionally to your phone
   k2-mcp snap             # look at the camera from a terminal
+  k2-mcp ntfy-setup       # make the phone alert topics and show them as QR codes
 
 `k2-mcp <command> --help` explains each one.
 """
@@ -38,12 +39,19 @@ def _snap(argv: list[str]) -> None:
     snap.main(argv)
 
 
+def _ntfy_setup(argv: list[str]) -> None:
+    from k2_mcp import ntfysetup
+
+    ntfysetup.main(argv)
+
+
 # note: each command imports its module only when run, so `k2-mcp status` stays quick
 COMMANDS: dict[str, Callable[[list[str]], None]] = {
     "serve": _serve,
     "status": _status,
     "watch": _watch,
     "snap": _snap,
+    "ntfy-setup": _ntfy_setup,
 }
 
 

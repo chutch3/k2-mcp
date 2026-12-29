@@ -1342,8 +1342,8 @@ async def diagnose(lines: int = 15, since_min: float = 0) -> str:
 
 
 NO_NTFY = (
-    f"phone alerts aren't set up: put K2_NTFY=<your ntfy topic URL> in {config.ENV_FILE} (chmod 600) "
-    "and restart the MCP server, or set it in the server's environment"
+    "phone alerts aren't set up: alerts('setup') makes the topics and shows QR codes to scan, or put "
+    f"K2_NTFY=<your ntfy topic URL> in {config.ENV_FILE} (chmod 600)"
 )
 
 
@@ -1403,12 +1403,34 @@ def _awake_prefix() -> list[str]:
 
 
 @mcp.tool()
-async def alerts(action: str = "status", keep_awake: bool = True) -> str:
-    """Phone alerts for the current or next print: on | off | status.
+async def alerts(action: str = "status", keep_awake: bool = True, new_topic: bool = False) -> str:
+    """Phone alerts for the current or next print: setup | on | off | status.
+    setup makes a random ntfy topic the first time and reuses it after (new_topic=True replaces
+    it), saves it in the private settings file and opens its QR code on this computer's screen for
+    the user to scan with the ntfy Android app; run it again to show the same code. The topic is a
+    secret: it never appears in the reply. Use it when alerts aren't set up yet.
     on starts a background watcher that pushes errors, pauses and completion to ntfy (K2_NTFY)
-    and stops by itself when the print ends; it outlives this session. keep_awake also stops this
+    and stops by itself when the print ends; it outlives this session. Its alerts carry Status and
+    Snapshot buttons that the phone can tap for an update (read-only). keep_awake also stops this
     computer sleeping until then (Linux). The watcher only notifies the phone: to hear about the
     print yourself, follow the log it reports (or call wait)."""
+    if action == "setup":
+        from k2_mcp import ntfysetup
+
+        try:
+            urls, report = await asyncio.to_thread(ntfysetup.setup, config.ENV_FILE, None, new_topic)
+        except Exception as e:  # noqa: BLE001 - say why setup failed, without a traceback
+            return f"setup failed: {type(e).__name__}: {e}"
+        # important: this server sends alerts and starts watchers with the topic at once
+        os.environ.update(urls)
+        for key in ntfysetup.OLD_KEYS:
+            os.environ.pop(key, None)
+        restart = (
+            "\nrestart running alerts (off, then on) to use a new topic"
+            if new_topic and _alerts_pid()
+            else ""
+        )
+        return report + restart
     pid = _alerts_pid()
     if action == "status":
         state = f"alerts on (pid {pid})" if pid else "alerts off"
@@ -1422,7 +1444,7 @@ async def alerts(action: str = "status", keep_awake: bool = True) -> str:
         ALERTS_PID.unlink(missing_ok=True)
         return "alerts off"
     if action != "on":
-        return "refused: action must be on, off or status"
+        return "refused: action must be setup, on, off or status"
     return await _alerts_on(keep_awake)
 
 

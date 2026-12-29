@@ -1,8 +1,12 @@
 """Phone alerts for k2-mcp watch events through ntfy (https://ntfy.sh or a self-hosted server)."""
 
 import asyncio
+import contextlib
+import json
 import os
 import sys
+import time
+from collections import deque
 
 import httpx
 
@@ -22,6 +26,23 @@ ALERTS = {
 }
 
 
+# note: read-only on purpose: anyone who learns the topic can publish to it, so no command may
+# move, heat or stop the printer
+COMMANDS = {"status": "status", "snapshot": "snapshot", "photo": "snapshot", "help": "help", "?": "help"}
+HELP = "Send status (progress, temperatures) or snapshot (the same with a camera photo)."
+COMMAND_GAP_S = 10  # note: answer at most one command per 10 s, so a burst can't flood the phone
+STALE_S = 120  # note: ignore commands older than this, e.g. queued while the watcher was offline
+RETRY_S = (5, 15, 30, 60)
+SENT_IDS = 50  # note: our own recent messages, never read back as commands
+
+
+def command(text: str) -> str | None:
+    """The command a message asks for (its first word, case ignored), or None. Anything else in the
+    topic is ignored, so ordinary messages there never get a reply."""
+    words = text.strip().lower().split()
+    return COMMANDS.get(words[0]) if words else None
+
+
 def classify(event: str) -> tuple[int, str] | None:
     """ntfy priority and tag for an event line, or None when it isn't worth a notification."""
     if event in ALERTS:
@@ -39,11 +60,21 @@ class Ntfy:
         self.headers = {"Authorization": f"Bearer {token}"} if token else {}
         self.snapshot_min = snapshot_min
         self.pending: set[asyncio.Task] = set()
+        self.answered = 0.0
+        self.sent_ids: deque[str] = deque(maxlen=SENT_IDS)
 
     @classmethod
     def from_env(cls, url: str | None) -> "Ntfy | None":
         url = url or os.environ.get("K2_NTFY", "").strip()
         return cls(url, os.environ.get("K2_NTFY_TOKEN", "").strip()) if url else None
+
+    def actions(self) -> str:
+        """ntfy action buttons that publish status and snapshot to the topic for the watcher."""
+        return "; ".join(
+            # note: priority 1 (min), so the tap's own message in the topic arrives silently
+            f"http, {label}, {self.url}, headers.Priority=1, body={body}, clear=true"
+            for label, body in (("Status", "status"), ("Snapshot", "snapshot"))
+        )
 
     def event(self, event: str, detail: str) -> None:
         hit = classify(event)
@@ -62,8 +93,17 @@ class Ntfy:
 
     async def send(self, title: str, message: str, priority: int, tag: str, photo: bool) -> str | None:
         """Publish one notification, with a camera frame when photo is set; the error text or None."""
-        params = {"title": title, "message": message, "priority": priority, "tags": tag}
         image = await self._snapshot() if photo else None
+        if photo and not image:
+            message += "\n(no photo: the camera didn't answer)"
+        # important: always titled; the watcher reads the same topic and skips titled messages
+        params = {
+            "title": title,
+            "message": message,
+            "priority": priority,
+            "tags": tag,
+            "actions": self.actions(),
+        }
         try:
             async with httpx.AsyncClient(timeout=30, headers=self.headers) as c:
                 if image:
@@ -72,6 +112,8 @@ class Ntfy:
                 else:
                     r = await c.post(self.url, params=params)
             r.raise_for_status()
+            with contextlib.suppress(ValueError, AttributeError):
+                self.sent_ids.append(r.json()["id"])
         except httpx.HTTPStatusError as e:
             # important: httpx's own message holds the URL, and the topic in it is the secret
             return f"HTTP {e.response.status_code} {e.response.reason_phrase}".strip()
@@ -98,3 +140,56 @@ class Ntfy:
     async def drain(self, timeout: float = 45) -> None:
         if self.pending:
             await asyncio.wait(self.pending, timeout=timeout)
+
+    async def listen(self) -> None:
+        """Answer read-only commands (button taps, typed words) published to the topic until cancelled."""
+        # note: no since means only new messages; ntfy rejects since=now
+        since, failures = "", 0
+        while True:
+            try:
+                timeout = httpx.Timeout(15, read=120)  # note: ntfy sends a keepalive every 45 s
+                async with (
+                    httpx.AsyncClient(timeout=timeout, headers=self.headers) as c,
+                    c.stream("GET", f"{self.url}/json", params={"since": since} if since else {}) as r,
+                ):
+                    r.raise_for_status()
+                    failures = 0
+                    async for line in r.aiter_lines():
+                        msg = json.loads(line) if line.strip() else {}
+                        if msg.get("event") != "message":
+                            continue
+                        since = msg.get("id") or since
+                        await self.answer(msg)
+            except httpx.HTTPStatusError as e:
+                err = f"HTTP {e.response.status_code} {e.response.reason_phrase}".strip()
+                print(f"ntfy: listening for commands: {err}", file=sys.stderr, flush=True)
+            except (httpx.HTTPError, ValueError) as e:
+                err = self.redact(f"{type(e).__name__}: {e}" if str(e) else type(e).__name__)
+                print(f"ntfy: listening for commands: {err}", file=sys.stderr, flush=True)
+            await asyncio.sleep(RETRY_S[min(failures, len(RETRY_S) - 1)])
+            failures += 1
+
+    async def answer(self, msg: dict) -> None:
+        """Reply to one command; skips our own messages (titled, or ids we sent), stale and rapid ones."""
+        if msg.get("title") or msg.get("id") in self.sent_ids or time.time() - msg.get("time", 0) > STALE_S:
+            return
+        cmd = command(msg.get("message", ""))
+        if cmd is None or time.monotonic() - self.answered < COMMAND_GAP_S:
+            return
+        self.answered = time.monotonic()
+        print(f"ntfy: command {cmd}", file=sys.stderr, flush=True)
+        if cmd == "help":
+            err = await self.send("K2: commands", HELP, 3, "question", photo=False)
+        else:
+            err = await self.send(f"K2: {cmd}", await self._status(), 3, "memo", photo=cmd == "snapshot")
+        if err:
+            print(f"ntfy: could not answer '{cmd}': {err}", file=sys.stderr, flush=True)
+
+    async def _status(self) -> str:
+        """The printer's status text, or why it isn't available."""
+        try:
+            from k2_mcp import server
+
+            return await asyncio.wait_for(server.status(), 20)
+        except Exception as e:  # noqa: BLE001 - the reply says what went wrong instead
+            return f"status unavailable: {type(e).__name__}"

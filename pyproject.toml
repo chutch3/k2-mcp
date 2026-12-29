@@ -9,6 +9,7 @@ dependencies = [
     "httpx>=0.29",
     "mcp[cli]>=2.3",
     "pillow>=13.0",
+    "qrcode>=8",
     "websockets>=17.4",
 ]
 
@@ -49,10 +50,11 @@ extend-select = [
 ignore = ["ASYNC109", "ASYNC240", "TD003"]
 
 [tool.ruff.lint.per-file-ignores]
-# k2-mcp snap and k2-mcp watch are CLIs: printing is their output (notify reports failed alerts on stderr).
+# k2-mcp snap, watch and ntfy-setup are CLIs: printing is their output (notify reports failed alerts on stderr).
 "src/k2_mcp/snap.py" = ["T201"]
 "src/k2_mcp/watch.py" = ["T201"]
 "src/k2_mcp/notify.py" = ["T201"]
+"src/k2_mcp/ntfysetup.py" = ["T201"]
 
 [tool.ty.environment]
 python-version = "3.12"
