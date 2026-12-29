@@ -49,7 +49,7 @@ to localhost only. The `snapshot` tool starts the bridge when it's needed.
 | `printer_config` | read the printer's loaded Klipper configuration (read-only): every section grouped by kind, or one section or setting by exact or partial name, e.g. `printer_config("chamber")` or `printer_config("extruder", "max_temp")`; long macro bodies cut unless `full=True`, password-like keys hidden |
 | `gcode` | raw G-code, with config-changing commands (and `FIRMWARE_RESTART`, see `restart_firmware`) blocked |
 
-`heat`, `move_bed`, `move`, `extrude`, `load` and `unload` refuse while the printer is busy outside a print, which is what a touchscreen Load, Unload or Flush looks like, so they never fight a routine started on the screen. Commands from this server run one at a time: calls made together queue in order instead of refusing each other, and turning heaters off or cancelling always goes through.
+`heat`, `move_bed`, `move`, `extrude`, `load` and `unload` refuse while the printer is busy outside a print, which is what a touchscreen Load, Unload or Flush looks like, so they never fight a routine started on the screen. `move` and `move_bed` also refuse when the axes they need aren't homed; pass `home=True` to home first, once nobody's hands are in the printer. Commands from this server run one at a time: calls made together queue in order instead of refusing each other, and turning heaters off or cancelling always goes through.
 
 `snapshot(inspect=True)` is for looking at a finished print, which the K2 leaves on a lowered
 bed. It raises the bed to the last print's height plus 15 mm below the nozzle (never nearer than

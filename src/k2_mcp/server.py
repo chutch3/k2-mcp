@@ -703,22 +703,39 @@ async def heat(bed: float | None = None, nozzle: float | None = None) -> str:
     return "set: " + ", ".join(cmds) + "\n" + _format(await _state(cr_age=None))
 
 
+HOME_HINT = "pass home=True to home first (the head moves fast, so hands out of the printer)"
+
+
+async def _home(axes: str) -> str | None:
+    """Home `axes` ("" = all); None when done, else why it didn't finish."""
+    if await _gcode(f"G28 {axes}".strip(), 180) is None:
+        return f"homing: {STILL_RUNNING}"
+    return None
+
+
 @mcp.tool()
 @_serial
-async def move_bed(z: float) -> str:
-    """Move the bed to absolute Z mm (bigger = further from nozzle). Only when idle and homed."""
+async def move_bed(z: float, home: bool = False) -> str:
+    """Move the bed to absolute Z mm (bigger = further from nozzle). Only when idle.
+    Needs all axes homed; home=True homes them first (the head travels to a corner and the
+    bed rises to the nozzle), so only pass it once the user's hands are clear of the printer."""
     st, refusal = await _idle_state()
     if st["ps"]["state"] in ("printing", "paused"):
         return "refused: a print is active"
     if refusal:
         return refusal
-    if "z" not in st["s"]["toolhead"].get("homed_axes", ""):
-        return "refused: Z not homed (home first with gcode('G28'))"
     if not 0 <= z <= 250:
         return "refused: z must be 0–250"
+    homed = ""
+    if "z" not in st["s"]["toolhead"].get("homed_axes", ""):
+        if not home:
+            return f"refused: Z not homed; {HOME_HINT}"
+        if why := await _home(""):
+            return why
+        homed = "homed, then "
     if await _gcode(f"G90\nG1 Z{z:g} F600") is None:
         return f"moving bed to Z{z:g}: {STILL_RUNNING}"
-    return f"moved bed to Z{z:g}"
+    return f"{homed}moved bed to Z{z:g}"
 
 
 SPOTS = {
@@ -746,34 +763,44 @@ def _spot(where: str | None, lo: float, hi: float, now: float) -> float:
 
 @mcp.tool()
 @_serial
-async def move(spot: str = "", x: float | None = None, y: float | None = None) -> str:
+async def move(spot: str = "", x: float | None = None, y: float | None = None, home: bool = False) -> str:
     """Move the toolhead when no print is running, e.g. to reach the hotend or clear a jam.
     spot: front-left | front | front-right | left | center | right | back-left | back | back-right
-    (front = towards the door). Or give absolute x and/or y mm. Needs X and Y homed."""
+    (front = towards the door). Or give absolute x and/or y mm. Needs X and Y homed;
+    home=True homes them first (the head travels fast to a corner), so only pass it once the
+    user's hands are clear of the printer."""
     st, refusal = await _idle_state()
     if st["ps"]["state"] == "printing":
         return "refused: a print is running (pause it first)"
     if refusal:
         return refusal
+    if spot and spot not in SPOTS:
+        return f"refused: unknown spot {spot!r}; use one of {', '.join(SPOTS)}"
+    if not spot and x is None and y is None:
+        return "nothing to do: give a spot or x/y"
     th = st["s"]["toolhead"]
+    homed = ""
     if not {"x", "y"} <= set(th.get("homed_axes", "")):
-        return "refused: X and Y not homed (home first with gcode('G28 X Y'))"
+        if not home:
+            return f"refused: X and Y not homed; {HOME_HINT}"
+        if why := await _home("X Y"):
+            return why
+        st, refusal = await _idle_state()
+        if refusal:
+            return refusal
+        th, homed = st["s"]["toolhead"], "homed, then "
     (x0, y0), (x1, y1) = th["axis_minimum"][:2], th["axis_maximum"][:2]
     pos = th["position"]
     if spot:
-        if spot not in SPOTS:
-            return f"refused: unknown spot {spot!r}; use one of {', '.join(SPOTS)}"
         sx, sy = SPOTS[spot]
         x, y = _spot(sx, x0, x1, pos[0]), _spot(sy, y0, y1, pos[1])
-    if x is None and y is None:
-        return "nothing to do: give a spot or x/y"
     x = pos[0] if x is None else x
     y = pos[1] if y is None else y
     if not (x0 <= x <= x1 and y0 <= y <= y1):
         return f"refused: ({x:g}, {y:g}) is outside X {x0:g}–{x1:g}, Y {y0:g}–{y1:g}"
     if await _gcode(f"G90\nG1 X{x:.1f} Y{y:.1f} F3000\nM400", 60) is None:
         return f"moving to X{x:.1f} Y{y:.1f}: {STILL_RUNNING}"
-    return f"toolhead at X{x:.1f} Y{y:.1f}"
+    return f"{homed}toolhead at X{x:.1f} Y{y:.1f}"
 
 
 MAX_EXTRUDE_MM, MAX_EXTRUDE_SPEED = 100, 5
