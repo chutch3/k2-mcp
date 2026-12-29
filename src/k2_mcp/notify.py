@@ -71,7 +71,8 @@ class Ntfy:
     def actions(self) -> str:
         """ntfy action buttons that publish status and snapshot to the topic for the watcher."""
         return "; ".join(
-            f"http, {label}, {self.url}, body={body}, clear=true"
+            # note: priority 1 (min), so the tap's own message in the topic arrives silently
+            f"http, {label}, {self.url}, headers.Priority=1, body={body}, clear=true"
             for label, body in (("Status", "status"), ("Snapshot", "snapshot"))
         )
 

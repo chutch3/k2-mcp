@@ -22,7 +22,8 @@ def test_command_words():
 
 def test_buttons_publish_to_the_same_topic():
     a = Ntfy(ALERT).actions()
-    assert f"http, Status, {ALERT}, body=status" in a and f"http, Snapshot, {ALERT}, body=snapshot" in a
+    assert f"http, Status, {ALERT}, headers.Priority=1, body=status" in a
+    assert f"http, Snapshot, {ALERT}, headers.Priority=1, body=snapshot" in a
 
 
 def test_redact_hides_the_topic():
