@@ -946,6 +946,173 @@ async def unload() -> str:
     return "unloaded the toolhead\n" + _format(await _state(cr_age=None))
 
 
+# note: where the nozzle tip sits in the camera frame with the head at the bed centre, and the
+# crop that shows it with a test strand hanging below it (measured on a K2 with the stock camera)
+STRAND_VIEW = {"cx": 0.49, "cy": 0.58, "zoom": 2.5}
+MOISTURE_MAX_MM, MOISTURE_MIN_C = 100, 180
+# note: raise_bed brings the bed this close under the nozzle so the strand coils onto the lit plate;
+# Z is homed only while the nozzle is below MOISTURE_HOME_MAX_C, since a hot, oozing tip upsets the
+# K2's bed probe; without a known Z to return to, the bed goes back down to MOISTURE_PARK_Z
+MOISTURE_BED_Z, MOISTURE_HOME_MAX_C, MOISTURE_PARK_Z = 30.0, 150.0, 100.0
+MOISTURE_GUIDE = (
+    "Listen: popping, crackling or hissing while it came out means the filament is wet. "
+    "Look: bubbles, pits or a frothy, uneven strand mean wet; a smooth, even strand that is solid "
+    "where you snap it means dry (carbon-fibre filament is always matte, so ignore shine)."
+)
+
+
+async def _filament_at_toolhead() -> bool | None:
+    try:
+        q = await _query("filament_switch_sensor filament_sensor")
+        return q["filament_switch_sensor filament_sensor"].get("filament_detected")
+    except (RuntimeError, KeyError):
+        return None
+
+
+def _moisture_temp(filament: str, nozzle: float | None) -> float | str:
+    if nozzle is not None:
+        return nozzle
+    if not filament:
+        return "refused: give nozzle= (the filament's print temperature) or a calibrated filament="
+    try:
+        records, _ = calib.load_checked()
+    except RuntimeError as e:
+        return f"refused: {e}"
+    rec = records.get(filament)
+    t = (rec or {}).get("values", {}).get("nozzle") if rec else None
+    if t is None:
+        return f"refused: no calibrated nozzle temperature for {filament!r}; give nozzle="
+    return float(t)
+
+
+@mcp.tool()
+async def moisture_test(
+    filament: str = "",
+    nozzle: float | None = None,
+    mm: float = 50,
+    speed: float = 2,
+    clean: bool = True,
+    raise_bed: bool = False,
+) -> list[Image | str] | str:
+    """Check whether the loaded filament is wet: heats to its print temperature, moves the nozzle
+    to the bed centre where the camera sees it, slowly pushes out a test strand, cools it with the
+    part fan and photographs it. Then (clean=True) the nozzle goes to the purge spot, is wiped by
+    the printer's own cleaning routine and the heater is turned off.
+    nozzle = °C, or filament = a preset with a calibrated nozzle temperature. mm (max 100) at
+    speed mm/s (max 5; slow makes popping easier to hear). The filament must already be loaded
+    to the toolhead. Tell the user first so they can listen at the nozzle.
+    raise_bed=True, only once the user confirms the bed is empty, brings the bed up to
+    30 mm under the nozzle so the strand lands on the plate where it shows up better, and moves it
+    back down afterwards. If Z isn't homed it homes Z first, which needs the nozzle below 150°C."""
+    if not 0 < mm <= MOISTURE_MAX_MM:
+        return f"refused: mm must be above 0 and at most {MOISTURE_MAX_MM}"
+    if not 0 < speed <= MAX_EXTRUDE_SPEED:
+        return f"refused: speed must be above 0 and at most {MAX_EXTRUDE_SPEED} mm/s"
+    temp = _moisture_temp(filament, nozzle)
+    if isinstance(temp, str):
+        return temp
+    if not MOISTURE_MIN_C <= temp <= MAX_NOZZLE:
+        return f"refused: nozzle must be {MOISTURE_MIN_C}–{MAX_NOZZLE}°C"
+    async with _lock:
+        st, refusal = await _idle_state()
+        if st["ps"]["state"] in ("printing", "paused"):
+            return "refused: a print is active"
+        if refusal:
+            return refusal
+        th = st["s"]["toolhead"]
+        if not {"x", "y"} <= set(th.get("homed_axes", "")):
+            return "refused: X and Y not homed (home first with gcode('G28 X Y'))"
+        if await _filament_at_toolhead() is False:
+            return "refused: the toolhead sensor sees no filament; load the slot first"
+        (x0, y0), (x1, y1) = th["axis_minimum"][:2], th["axis_maximum"][:2]
+        x, y = (x0 + x1) / 2, (y0 + y1) / 2
+        out: list[Image | str] = []
+        extruded = False
+        bed_back: float | None = None
+        if raise_bed:
+            z_homed = "z" in th.get("homed_axes", "")
+            if not z_homed:
+                hot = st["s"]["extruder"]["temperature"]
+                if hot >= MOISTURE_HOME_MAX_C:
+                    return (
+                        f"refused: Z isn't homed and the nozzle is at {hot:.0f}°C; homing Z needs it "
+                        f"below {MOISTURE_HOME_MAX_C:g}°C (turn the heater off and wait), "
+                        "or run without raise_bed"
+                    )
+                try:
+                    if await _gcode("G28 Z", 180) is None:
+                        return "Z homing was still running after 3 minutes; check the printer"
+                except RuntimeError as e:
+                    return f"refused: homing Z failed ({e})"
+                th = (await _query("toolhead"))["toolhead"]
+            z_now = th["position"][2]
+            bed_back = z_now if z_homed else max(z_now, MOISTURE_PARK_Z)
+        try:
+            if bed_back is not None:
+                # important: the bed only comes up because the user said it is empty
+                await _gcode(f"G90\nG1 X{x:.1f} Y{y:.1f} F3000\nG1 Z{MOISTURE_BED_Z:g} F600\nM400", 120)
+            if await _gcode(f"M109 S{temp:g}", 600) is None:
+                out.append(f"the nozzle hadn't reached {temp:g}°C after 10 minutes; check the printer")
+                return out
+            await _gcode(f"G90\nG1 X{x:.1f} Y{y:.1f} F3000\nM400", 60)
+            script = (
+                f"SAVE_GCODE_STATE NAME=k2mcp_moisture\nM83\nG1 E{mm:g} F{speed * 60:g}\nM400\n"
+                "RESTORE_GCODE_STATE NAME=k2mcp_moisture"
+            )
+            extruded = True
+            if await _gcode(script, mm / speed + 30) is None:
+                out.append(
+                    f"the test extrude was still running after {mm / speed + 30:.0f} s; check the printer"
+                )
+                return out
+            # note: the same 4 s part-fan blast the firmware's EXTRUDE_TEST uses to set the strand
+            await _gcode("SET_PIN PIN=fan0 VALUE=255\nG4 P4000\nSET_PIN PIN=fan0 VALUE=0", 30)
+            where = f", bed {MOISTURE_BED_Z:g} mm below" if bed_back is not None else ""
+            out.append(f"pushed out {mm:g} mm at {speed:g} mm/s, {temp:g}°C, nozzle at the bed centre{where}")
+            out.append(await _photo(1024, False, 1, 0.5, 0.5))
+            out.append(await _photo(1024, False, **STRAND_VIEW))
+        finally:
+            with anyio.CancelScope(shield=True):
+                # note: lower the bed first so the trip to the purge spot has the usual clearance
+                if bed_back is not None:
+                    out.append(await _moisture_bed_back(bed_back))
+                out.append(await _moisture_cleanup(clean and extruded))
+        out.append(MOISTURE_GUIDE)
+        out.append(_format(await _state()))
+        return out
+
+
+async def _moisture_bed_back(z: float) -> str:
+    """Lower the bed again after raise_bed; moving away from the nozzle is always safe."""
+    try:
+        if await _gcode(f"G90\nG1 Z{z:.1f} F600\nM400", 120) is None:
+            return f"the bed may still be moving down to Z{z:.1f}"
+    except RuntimeError as e:
+        return f"bed left about {MOISTURE_BED_Z:g} mm under the nozzle: lowering it failed ({e})"
+    return f"bed lowered to Z{z:.1f}"
+
+
+async def _moisture_cleanup(wipe: bool) -> str:
+    """Wipe the strand off at the purge spot (the firmware's own moves) and turn the heater off."""
+    notes = []
+    if wipe:
+        try:
+            done = await _gcode("BOX_GO_TO_EXTRUDE_POS\nBOX_NOZZLE_CLEAN", 120)
+            notes.append(
+                "nozzle wiped at the purge spot" if done is not None else f"nozzle wipe: {STILL_RUNNING}"
+            )
+        except RuntimeError as e:
+            notes.append(f"nozzle wipe failed ({e}); the strand may still hang from the nozzle")
+    else:
+        notes.append("no nozzle wipe")
+    try:
+        await _gcode("M104 S0", 15)
+        notes.append("heater off")
+    except RuntimeError as e:
+        notes.append(f"turning the heater off failed ({e}); turn it off at the screen")
+    return "; ".join(notes)
+
+
 @mcp.tool()
 @_serial
 async def pause() -> str:
