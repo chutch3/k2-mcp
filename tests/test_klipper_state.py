@@ -3,7 +3,7 @@ import asyncio
 import httpx
 import pytest
 
-from k2_mcp import logs, server, status, watch
+from k2_mcp import logs, printerconfig, server, status, watch
 from k2_mcp.gcodecheck import check
 
 WRAPPED = '{"code":"key1", "msg":"Shutdown due to webhooks request\nPrinter is shutdown'
@@ -259,3 +259,56 @@ def test_watch_alert_says_why(monkeypatch, handler, expected):
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
     monkeypatch.setattr(watch, "HTTP", "http://printer.example:7125")
     assert asyncio.run(watch.klipper_why("shutdown")) == expected
+
+
+CONFIG = {
+    "extruder": {"max_temp": 350.0, "pressure_advance": 0.04, "nozzle_diameter": 0.4},
+    "heater_bed": {"max_temp": 115.0},
+    "idle_timeout": {"timeout": 99999999.0, "gcode": "\nTURN_OFF_HEATERS\nM84\n"},
+    "temperature_fan chamber_fan": {"max_temp": 70.0},
+    "temperature_sensor chamber_temp": {"sensor_type": "EPCOS 100K B57560G104F"},
+    "gcode_macro load_material": {"gcode": "G28\n" * 200},
+    "gcode_macro quit_material": {"gcode": "M104 S0"},
+    "webhooks extra": {"api_key": "abc123", "password": "hunter2"},
+}
+
+
+def test_printer_config_overview_groups_kinds():
+    out = printerconfig.describe(CONFIG)
+    assert out.splitlines()[0] == "8 sections"
+    assert "  extruder, heater_bed, idle_timeout" in out
+    assert "  gcode_macro (2): load_material, quit_material" in out
+    assert "  temperature_fan (1): chamber_fan" in out
+
+
+def test_printer_config_section_key_and_partial_names():
+    assert (
+        printerconfig.describe(CONFIG, "idle_timeout", "timeout") == "[idle_timeout]\n  timeout: 99999999.0"
+    )
+    out = printerconfig.describe(CONFIG, "chamber")
+    assert "[temperature_fan chamber_fan]" in out and "[temperature_sensor chamber_temp]" in out
+    assert printerconfig.describe(CONFIG, "Heater_Bed", "max") == "[heater_bed]\n  max_temp: 115.0"
+    assert "has no setting matching 'nope'" in printerconfig.describe(CONFIG, "extruder", "nope")
+    assert printerconfig.describe(CONFIG, "extrudr").startswith(
+        "no section matching 'extrudr'; close: extruder"
+    )
+
+
+def test_printer_config_cuts_long_values_and_hides_secrets():
+    out = printerconfig.describe(CONFIG, "load_material")
+    assert "(799 characters; full=True for all)" in out
+    assert "(characters" not in printerconfig.describe(CONFIG, "load_material", full=True)
+    hidden = printerconfig.describe(CONFIG, "webhooks extra")
+    assert "abc123" not in hidden and "hunter2" not in hidden and hidden.count("(hidden)") == 2
+
+
+def test_printer_config_tool_reads_configfile(monkeypatch):
+    seen = {}
+
+    async def req(method, path, **kw):
+        seen.update(kw.get("params", {}))
+        return _R({"result": {"status": {"configfile": {"settings": CONFIG}}}})
+
+    monkeypatch.setattr(server, "_req", req)
+    assert asyncio.run(server.printer_config("heater_bed")) == "[heater_bed]\n  max_temp: 115.0"
+    assert seen == {"configfile": "settings"}

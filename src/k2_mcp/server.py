@@ -22,7 +22,7 @@ import httpx
 from mcp.server.mcpserver import Image, MCPServer
 
 from k2_mcp import calibration as calib
-from k2_mcp import calmath, cfs, config, logs, projectfile
+from k2_mcp import calmath, cfs, config, logs, printerconfig, projectfile
 from k2_mcp.creality import CREALITY_ERRORS, creality, creality_set
 from k2_mcp.gcodecheck import check, parents, presets, settings, used_slots
 from k2_mcp.gcodefeatures import features
@@ -331,6 +331,20 @@ async def status() -> str:
     """One compact snapshot: Klipper's state when it isn't ready, print state/file/progress/ETA/layer,
     temps, live pressure advance, CFS slot colours, and whether a screen routine is running."""
     return _format(await _state())
+
+
+@mcp.tool()
+async def printer_config(section: str = "", key: str = "", full: bool = False) -> str:
+    """Read the printer's loaded Klipper configuration, read-only (it never changes printer.cfg):
+    limits, sensors, macros, the pressure advance it starts with, the idle timeout, and so on.
+    Without section: every section name, grouped by kind (gcode_macro, temperature_sensor, ...).
+    section: an exact name or part of one ("chamber" finds temperature_fan chamber_fan and
+    temperature_sensor chamber_temp); key narrows each to one setting ("max_temp").
+    Values longer than 300 characters, such as macro bodies, are cut unless full=True. Keys that
+    look like passwords or tokens are hidden."""
+    r = await _req("GET", "/printer/objects/query", params={"configfile": "settings"}, timeout=30)
+    settings = r.json()["result"]["status"]["configfile"]["settings"]
+    return printerconfig.describe(settings, section, key, full)
 
 
 RESTART_WAIT_S, RESTART_SETTLE_S = 90, 15
