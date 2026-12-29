@@ -133,5 +133,5 @@ def test_listen_streams_messages_and_retries(monkeypatch):
     with pytest.raises(_Stop):
         asyncio.run(n.listen())
     assert got == ["status", "status"]
-    assert str(calls[0].url) == f"{CMD}/json?since=now"
+    assert str(calls[0].url) == f"{CMD}/json"  # note: ntfy rejects since=now
     assert calls[1].url.params["since"] == "z9"  # note: reconnects pick up after the last message

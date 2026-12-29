@@ -144,13 +144,14 @@ class Ntfy:
 
     async def listen(self) -> None:
         """Answer read-only commands sent to the command topic until cancelled."""
-        since, failures = "now", 0
+        # note: no since means only new messages; ntfy rejects since=now
+        since, failures = "", 0
         while True:
             try:
                 timeout = httpx.Timeout(15, read=120)  # note: ntfy sends a keepalive every 45 s
                 async with (
                     httpx.AsyncClient(timeout=timeout, headers=self.headers) as c,
-                    c.stream("GET", f"{self.commands}/json", params={"since": since}) as r,
+                    c.stream("GET", f"{self.commands}/json", params={"since": since} if since else {}) as r,
                 ):
                     r.raise_for_status()
                     failures = 0
