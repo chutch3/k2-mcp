@@ -49,6 +49,7 @@ to localhost only. The `snapshot` tool starts the bridge when it's needed.
 | `diagnose` | recent errors from the console (timestamped, optionally only the last N minutes) and `klippy.log`, with known K2 codes explained; the latest shutdown: when, why, errors in the 30 s before, and which apps connected just before (an emergency stop tapped on a phone's web page shows up here) |
 | `restart_firmware` | restart Klipper (`FIRMWARE_RESTART`) to clear a shutdown; refused during a print or screen routine on a ready printer, waits until ready; heaters go off and axes need homing |
 | `printer_config` | read the printer's loaded Klipper configuration (read-only): every section grouped by kind, or one section or setting by exact or partial name, e.g. `printer_config("chamber")` or `printer_config("extruder", "max_temp")`; long macro bodies cut unless `full=True`, password-like keys hidden |
+| `dry` | dry a filament spool on the heated bed: `dry("start", "PETG-CF", spool_on_bed=True)` holds the chamber at the material's drying temperature (PETG-CF 65°C for 8 h; `temp=`/`hours=` override) by moving the bed target, caps it with the chamber fan, and watches in the background with phone alerts; `dry("off")`, `dry("status")`. See below |
 | `gcode` | raw G-code, with config-changing commands (and `FIRMWARE_RESTART`, see `restart_firmware`) blocked |
 
 `heat`, `move_bed`, `move`, `extrude`, `load`, `unload`, `moisture_test` and `clean_nozzle` refuse while the printer is busy outside a print, which is what a touchscreen Load, Unload or Flush looks like, so they never fight a routine started on the screen. `move` and `move_bed` also refuse when the axes they need aren't homed; pass `home=True` to home first, once nobody's hands are in the printer. Commands from this server run one at a time: calls made together queue in order instead of refusing each other, and turning heaters off or cancelling always goes through.
@@ -181,6 +182,29 @@ From an agent, set `K2_NTFY` in that file or the MCP server's environment and us
   `alerts("off")` stops it.
 - `upload(path, start=True, alerts=True)` uploads, starts the print and turns alerts on in one call.
 - `notify(message, priority=3, photo=False)` sends a one-off notification, e.g. a test.
+
+### Drying filament on the bed
+
+A spool that needs drying hotter than a dryer goes (PETG and PETG-CF want 65°C) can dry on the
+printer: lay it flat on the bed, close the printer, then `dry("start", "PETG-CF", spool_on_bed=True)`
+from an agent, or `k2-mcp dry run --material PETG-CF` in a terminal.
+
+- The bed is the heater and the chamber sensor the thermometer: the bed target starts 25°C above
+  the drying temperature and moves 5°C every 5 minutes (50–100°C) so the chamber air settles at it.
+  The chamber fan is set to vent 3°C above it, which caps overshoot.
+- Drying temperatures: PLA 45°C, TPU 50°C, PETG 65°C, PETG-CF 65°C (8 h), ABS, ASA, PC and nylon
+  70°C. Variants and brand names find their family (`Fiberon PETG-rCF08` is PETG-CF).
+- With `K2_NTFY` set, the phone hears about a chamber 8°C over, a bed that doesn't hold, the printer
+  starting to move, Klipper stopping, the printer going offline, the halfway point (flip the
+  spool) and the end.
+- At the end, on `dry("off")` / `k2-mcp dry off`, Ctrl-C or a failure, the bed goes off and the fan
+  returns to its own target. On Linux a systemd timer does the same 15 minutes after the planned
+  end if the process died, and the computer is kept awake meanwhile.
+- If a print or homing starts, the dry stops and leaves the heaters to it. Homing raises the bed to
+  the nozzle, so don't start either while the spool is on the bed.
+- `status` and the status bar show `drying PETG-CF: chamber 63/65°C, bed 95°C, 5h12m left`.
+- Weighing the spool before and after shows how much water came out; it's dry once it stops
+  getting lighter.
 
 ## Development
 

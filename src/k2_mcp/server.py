@@ -23,6 +23,7 @@ from mcp.server.mcpserver import Image, MCPServer
 
 from k2_mcp import calibration as calib
 from k2_mcp import calmath, cfs, config, logs, printerconfig, projectfile
+from k2_mcp import dry as drying
 from k2_mcp.creality import CREALITY_ERRORS, creality, creality_set
 from k2_mcp.gcodecheck import check, parents, presets, settings, used_slots
 from k2_mcp.gcodefeatures import features
@@ -317,6 +318,10 @@ def _format(st: dict) -> str:
         f" | homed '{th.get('homed_axes', '')}'"
         + (f" | PA {ex['pressure_advance']:g}" if ex.get("pressure_advance") is not None else "")
     )
+    if dried := drying.running():
+        lines.append(
+            drying.summary(dried) + " (nothing may home Z or start a print until the spool is off the bed)"
+        )
     lines += _cfs_lines(s.get("box", {}), s.get("filament_rack"))
     err = (st.get("cr") or {}).get("err") or {}
     if err.get("errcode") or err.get("key"):
@@ -1830,6 +1835,140 @@ async def _alerts_on(keep_awake: bool = True) -> str:
         f"alerts on (pid {proc.pid}){awake} until the print ends\n{_alerts_tail()}\n"
         f"These go to the phone only. To be told yourself, run in the background: "
         f"until grep -qE {shlex.quote(ALERT_END)} {log}; do sleep 60; done; tail -4 {log}"
+    )
+
+
+DRY_BACKUP_S = 15 * 60  # note: the backup timer fires this long after the dry should have ended
+
+
+@mcp.tool()
+async def dry(
+    action: str = "status",
+    material: str = "",
+    temp: float | None = None,
+    hours: float | None = None,
+    spool_on_bed: bool = False,
+    keep_awake: bool = True,
+) -> str:
+    """Dry a filament spool on the heated bed: start | off | status.
+    start heats the bed and keeps moving its target so the chamber air holds the material's drying
+    temperature (e.g. PETG-CF 65°C for 8 h; temp=/hours= override), sets the chamber fan to vent
+    just above it, and watches in the background, outliving this session: phone alerts (ntfy) when
+    the chamber overheats, the bed doesn't hold, the printer starts moving, Klipper stops or the
+    printer goes offline, a reminder to flip the spool halfway, and a message when done. At the end,
+    on off or if it fails, the bed goes off and the fan returns to its own target; a backup timer
+    (Linux) does the same if the process dies. keep_awake stops this computer sleeping meanwhile.
+    Only start once the user confirms the spool lies flat on the bed and the printer is closed
+    (spool_on_bed=True), and warn them: nothing may home Z or start a print until the spool is off
+    the bed, since homing raises the bed to the nozzle."""
+    if action == "status":
+        st = drying.running()
+        tail = _tail(DRY_LOG)
+        return (drying.summary(st) if st else "no dry running") + (f"\nlast lines:\n{tail}" if tail else "")
+    if action == "off":
+        return await drying.off()
+    if action != "start":
+        return "refused: action must be start, off or status"
+    got = drying.plan(material, temp, hours)
+    if isinstance(got, str):
+        return got
+    if not spool_on_bed:
+        return (
+            "refused: ask the user to lay the spool flat on the bed and close the printer, then call "
+            "again with spool_on_bed=True; tell them nothing may home Z or start a print meanwhile"
+        )
+    if drying.running():
+        return "refused: a dry is already running (dry('off') ends it)"
+    async with _lock:
+        q = await _query("webhooks", "print_stats", "idle_timeout")
+        if (q.get("webhooks") or {}).get("state") != "ready":
+            return "refused: Klipper isn't ready (status says why)"
+        if q["print_stats"]["state"] in ("printing", "paused"):
+            return "refused: a print is active"
+        if _busy({"ps": q["print_stats"], "s": q}):
+            return BUSY
+    t, h = got
+    return await _dry_start(material, t, h, keep_awake)
+
+
+DRY_LOG = STATE_DIR / "dry.log"
+
+
+def _tail(path: Path, n: int = 5) -> str:
+    try:
+        return "\n".join(path.read_text(errors="replace").splitlines()[-n:])
+    except OSError:
+        return ""
+
+
+def _dry_backup(hours: float) -> str:
+    """A systemd timer that tidies up after a dry whose process died; a note on what was set up."""
+    if not shutil.which("systemd-run"):
+        return "no backup timer (needs systemd)"
+    env = [
+        f"--setenv={k}={os.environ[k]}"
+        for k in ("K2_HOST", "K2_STATE_DIR", "K2_CONFIG_DIR")
+        if os.environ.get(k)
+    ]
+    secs = int(hours * 3600 + DRY_BACKUP_S)
+    cmd = [
+        "systemd-run",
+        "--user",
+        "--quiet",
+        f"--on-active={secs}",
+        f"--unit=k2-dry-backup-{int(time.time())}",
+        *env,
+        sys.executable,
+        "-m",
+        "k2_mcp.dry",
+        "off",
+        "--stale",
+    ]
+    try:
+        done = subprocess.run(cmd, capture_output=True, timeout=15, check=False)
+    except (OSError, subprocess.SubprocessError) as e:
+        return f"no backup timer ({type(e).__name__})"
+    return (
+        "a backup timer turns the bed off if the dry's process dies"
+        if done.returncode == 0
+        else ("no backup timer (systemd-run failed)")
+    )
+
+
+async def _dry_start(material: str, temp: float, hours: float, keep_awake: bool) -> str:
+    STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    run = [sys.executable, "-m", "k2_mcp.dry", "run", "--temp", f"{temp:g}", "--hours", f"{hours:g}"]
+    if material:
+        run += ["--material", material]
+    prefix = (
+        [a.replace("K2 print alerts", "K2 filament drying") for a in _awake_prefix()] if keep_awake else []
+    )
+    fd = os.open(DRY_LOG, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w") as log:
+        # important: its own session, like the alert watcher, so the dry outlives this server
+        proc = await asyncio.to_thread(
+            subprocess.Popen,
+            prefix + run,
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    await asyncio.sleep(5)
+    if proc.poll() is not None:
+        return f"dry failed to start (exit {proc.returncode}):\n{_tail(DRY_LOG)}"
+    backup = await asyncio.to_thread(_dry_backup, hours)
+    alerts = (
+        "phone alerts on" if os.environ.get("K2_NTFY", "").strip() else "no phone alerts (K2_NTFY isn't set)"
+    )
+    awake = ", keeping this computer awake" if prefix else ""
+    log_q = shlex.quote(str(DRY_LOG))
+    return (
+        f"drying at {temp:g}°C for {hours:g} h ({alerts}{awake}; {backup})\n{_tail(DRY_LOG)}\n"
+        "Tell the user: nothing may home Z or start a print until the spool is off the bed. "
+        "To be told yourself, run in the background: "
+        f"until grep -qE {shlex.quote(drying.ALERT_END)} {log_q}; do sleep 60; done; tail -4 {log_q}"
     )
 
 
