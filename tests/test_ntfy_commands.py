@@ -8,38 +8,25 @@ import pytest
 from k2_mcp import notify
 from k2_mcp.notify import Ntfy, command
 
-ALERT, CMD = "https://ntfy.example/alert-secret", "https://ntfy.example/cmd-secret"
+ALERT = "https://ntfy.example/alert-secret"
 
 
 def test_command_words():
     assert command("status") == "status"
     assert command("  Snapshot please ") == "snapshot"
     assert command("photo") == "snapshot"
-    assert command("cancel") == "help"
+    assert command("help") == command("?") == "help"
+    assert command("cancel") is None  # note: other messages in the topic get no reply
     assert command("   ") is None
 
 
-def test_from_env_reads_the_command_topic(monkeypatch):
-    monkeypatch.setenv("K2_NTFY", ALERT)
-    monkeypatch.setenv("K2_NTFY_COMMANDS", CMD)
-    n = Ntfy.from_env(None)
-    assert n is not None and n.commands == CMD
+def test_buttons_publish_to_the_same_topic():
+    a = Ntfy(ALERT).actions()
+    assert f"http, Status, {ALERT}, body=status" in a and f"http, Snapshot, {ALERT}, body=snapshot" in a
 
 
-def test_buttons_only_with_a_command_topic():
-    assert Ntfy(ALERT).actions() == ""
-    a = Ntfy(ALERT, commands=CMD).actions()
-    assert f"http, Status, {CMD}, body=status" in a and f"http, Snapshot, {CMD}, body=snapshot" in a
-
-
-def test_one_topic_for_both_turns_commands_off():
-    assert Ntfy(ALERT, commands=ALERT + "/").commands == ""
-
-
-def test_redact_hides_both_topics():
-    n = Ntfy(ALERT, commands=CMD)
-    out = n.redact(f"failed {CMD}/json and {ALERT} (cmd-secret)")
-    assert "secret" not in out
+def test_redact_hides_the_topic():
+    assert "secret" not in Ntfy(ALERT).redact(f"failed {ALERT}/json (alert-secret)")
 
 
 def _mock(monkeypatch, handler):
@@ -52,10 +39,10 @@ def test_send_adds_buttons_and_says_when_the_photo_failed(monkeypatch):
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request)
-        return httpx.Response(200, request=request)
+        return httpx.Response(200, request=request, json={"id": "own1"})
 
     _mock(monkeypatch, handler)
-    n = Ntfy(ALERT, commands=CMD)
+    n = Ntfy(ALERT)
 
     async def no_photo():
         return None
@@ -63,7 +50,8 @@ def test_send_adds_buttons_and_says_when_the_photo_failed(monkeypatch):
     monkeypatch.setattr(n, "_snapshot", no_photo)
     assert asyncio.run(n.send("t", "m", 3, "x", photo=True)) is None
     q = seen[0].url.params
-    assert "body=snapshot" in q["actions"] and "camera didn't answer" in q["message"]
+    assert "body=snapshot" in q["actions"] and "camera didn't answer" in q["message"] and q["title"] == "t"
+    assert list(n.sent_ids) == ["own1"]  # note: so the listener never answers its own message
 
 
 def _answers(monkeypatch, n):
@@ -85,7 +73,7 @@ def _msg(text, **kw):
 
 
 def test_answer_replies_and_rate_limits(monkeypatch):
-    n = Ntfy(ALERT, commands=CMD)
+    n = Ntfy(ALERT)
     sent = _answers(monkeypatch, n)
     asyncio.run(n.answer(_msg("snapshot")))
     asyncio.run(n.answer(_msg("status")))  # note: within COMMAND_GAP_S, so dropped
@@ -95,13 +83,16 @@ def test_answer_replies_and_rate_limits(monkeypatch):
     assert sent[-1] == ("K2: status", "printing 40%", False)
 
 
-def test_answer_skips_stale_titled_and_unknown_gets_help(monkeypatch):
-    n = Ntfy(ALERT, commands=CMD)
+def test_answer_skips_stale_own_and_other_messages_and_helps(monkeypatch):
+    n = Ntfy(ALERT)
     sent = _answers(monkeypatch, n)
+    n.sent_ids.append("mine")
     asyncio.run(n.answer(_msg("status", time=int(time.time()) - notify.STALE_S - 5)))
     asyncio.run(n.answer(_msg("status", title="K2: status")))
+    asyncio.run(n.answer(_msg("status", id="mine")))
+    asyncio.run(n.answer(_msg("print complete")))
     assert sent == []
-    asyncio.run(n.answer(_msg("pause")))
+    asyncio.run(n.answer(_msg("help")))
     assert sent[0][0] == "K2: commands" and "status" in sent[0][1]
 
 
@@ -118,7 +109,7 @@ def test_listen_streams_messages_and_retries(monkeypatch):
         return httpx.Response(200, request=request, text="\n".join(json.dumps(x) for x in lines) + "\n")
 
     _mock(monkeypatch, handler)
-    n = Ntfy(ALERT, commands=CMD)
+    n = Ntfy(ALERT)
     got = []
 
     async def answer(msg):
@@ -133,5 +124,5 @@ def test_listen_streams_messages_and_retries(monkeypatch):
     with pytest.raises(_Stop):
         asyncio.run(n.listen())
     assert got == ["status", "status"]
-    assert str(calls[0].url) == f"{CMD}/json"  # note: ntfy rejects since=now
+    assert str(calls[0].url) == f"{ALERT}/json"  # note: ntfy rejects since=now
     assert calls[1].url.params["since"] == "z9"  # note: reconnects pick up after the last message

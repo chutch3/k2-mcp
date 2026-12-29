@@ -1403,12 +1403,12 @@ def _awake_prefix() -> list[str]:
 
 
 @mcp.tool()
-async def alerts(action: str = "status", keep_awake: bool = True, new_topics: bool = False) -> str:
+async def alerts(action: str = "status", keep_awake: bool = True, new_topic: bool = False) -> str:
     """Phone alerts for the current or next print: setup | on | off | status.
-    setup makes random ntfy topics for alerts and for phone commands (keeping any already set;
-    new_topics=True replaces them), saves them in the private settings file and opens their QR
-    codes on this computer's screen for the user to scan with the ntfy Android app. The topics are
-    secrets: they never appear in the reply. Use it when alerts aren't set up yet.
+    setup makes a random ntfy topic the first time and reuses it after (new_topic=True replaces
+    it), saves it in the private settings file and opens its QR code on this computer's screen for
+    the user to scan with the ntfy Android app; run it again to show the same code. The topic is a
+    secret: it never appears in the reply. Use it when alerts aren't set up yet.
     on starts a background watcher that pushes errors, pauses and completion to ntfy (K2_NTFY)
     and stops by itself when the print ends; it outlives this session. Its alerts carry Status and
     Snapshot buttons that the phone can tap for an update (read-only). keep_awake also stops this
@@ -1418,12 +1418,18 @@ async def alerts(action: str = "status", keep_awake: bool = True, new_topics: bo
         from k2_mcp import ntfysetup
 
         try:
-            urls, report = await asyncio.to_thread(ntfysetup.setup, config.ENV_FILE, None, new_topics)
+            urls, report = await asyncio.to_thread(ntfysetup.setup, config.ENV_FILE, None, new_topic)
         except Exception as e:  # noqa: BLE001 - say why setup failed, without a traceback
             return f"setup failed: {type(e).__name__}: {e}"
-        # important: this server sends alerts and starts watchers with the new topics at once
+        # important: this server sends alerts and starts watchers with the topic at once
         os.environ.update(urls)
-        restart = "; restart running alerts (off, then on) to use new topics" if _alerts_pid() else ""
+        for key in ntfysetup.OLD_KEYS:
+            os.environ.pop(key, None)
+        restart = (
+            "\nrestart running alerts (off, then on) to use a new topic"
+            if new_topic and _alerts_pid()
+            else ""
+        )
         return report + restart
     pid = _alerts_pid()
     if action == "status":

@@ -10,7 +10,7 @@ exits when the --until event happens or the print ends/fails.
   k2-mcp watch --progress 25          # also report every 25 %
   k2-mcp watch --ntfy https://ntfy.sh/your-topic   # also push alerts to your phone (or set K2_NTFY)
 
-With K2_NTFY_COMMANDS set to a second topic, it also answers status and snapshot sent there.
+With K2_NTFY set it also answers status and snapshot published to that topic (the alerts' buttons).
 """
 
 import argparse
@@ -236,7 +236,7 @@ class Watcher:
 
 
 async def run(args) -> int:
-    listener = asyncio.create_task(NOTIFY.listen()) if NOTIFY and NOTIFY.commands else None
+    listener = asyncio.create_task(NOTIFY.listen()) if NOTIFY else None
     try:
         return await watch(args)
     finally:
