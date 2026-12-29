@@ -138,11 +138,11 @@ into the CFS, so it's only logged (`filament unloaded`), not sent.
 
 For a self-hosted ntfy server with access control, set `K2_NTFY_TOKEN` to an access token.
 
-The quickest setup on Android is `k2-mcp ntfy-setup`. It makes two random topics, saves them in
+The quickest setup on Android is `alerts("setup")` from the agent, or `k2-mcp ntfy-setup` in a terminal. It makes two random topics, saves them in
 the private settings file below, and opens an image with a QR code for each. Scan the first with
 your phone's camera to open the ntfy app on that topic and subscribe; the second is only needed
 to type commands. It never prints the topics, so they stay out of logs and agent sessions; delete
-the image once scanned. Run it again and it keeps the topics it made (`--new` replaces them);
+the image once scanned. Run it again and it keeps the topics it made (`new_topics=True` / `--new` replaces them); the MCP server uses new topics straight away;
 `--server` picks a self-hosted server and `--terminal` draws the codes in your terminal instead.
 
 To ask the printer for an update from your phone, set `K2_NTFY_COMMANDS` to a second long random

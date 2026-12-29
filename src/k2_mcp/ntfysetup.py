@@ -143,6 +143,29 @@ def draw_terminal(urls: dict[str, str]) -> None:
         _qr(app_link(urls[key])).print_ascii(out=sys.stdout, invert=True)
 
 
+def _current(env_file: Path) -> dict[str, str]:
+    return config.parse(env_file.read_text()) if env_file.exists() else {}
+
+
+def setup(env_file: Path, server: str | None = None, new: bool = False) -> tuple[dict[str, str], str]:
+    """Make the missing topics, save them and open their QR codes on this computer's screen.
+    Returns the topic URLs (for the caller's own use, never to print) and a report without them."""
+    urls, notes = plan(_current(env_file), server, new)
+    # note: draw the codes before saving, so a failure leaves the settings file as it was
+    sheet = image(urls)
+    update_env(env_file, urls)
+    path = env_file.parent / IMAGE_NAME
+    save_image(sheet, path)
+    shown = open_image(path)
+    notes += [
+        f"saved to {env_file} (only you can read it)",
+        f"QR codes: {path}"
+        + (" (opened on this computer's screen)" if shown else " (no image viewer found: open it)"),
+        f"scan the alerts code with the phone's camera to subscribe, then delete the image: rm {path}",
+    ]
+    return urls, "\n".join(notes)
+
+
 def main(argv: list[str] | None = None, env_file: Path | None = None) -> None:
     p = argparse.ArgumentParser(
         prog="k2-mcp ntfy-setup", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -159,19 +182,11 @@ def main(argv: list[str] | None = None, env_file: Path | None = None) -> None:
         # important: the codes hold the topics, so never write them where a log or an agent reads them
         sys.exit("--terminal draws the codes only on a terminal, so the topics can't end up in a log")
     env_file = env_file or config.ENV_FILE
-    current = config.parse(env_file.read_text()) if env_file.exists() else {}
-    urls, notes = plan(current, args.server, args.new)
-    # note: draw the codes before saving, so a failure leaves the settings file as it was
-    sheet = None if args.terminal else image(urls)
-    update_env(env_file, urls)
-    print("\n".join(notes))
-    print(f"saved to {env_file} (only you can read it)")
     if args.terminal:
+        urls, notes = plan(_current(env_file), args.server, args.new)
+        update_env(env_file, urls)
+        print("\n".join([*notes, f"saved to {env_file} (only you can read it)"]))
         draw_terminal(urls)
-    elif sheet is not None:
-        path = env_file.parent / IMAGE_NAME
-        save_image(sheet, path)
-        shown = open_image(path)
-        print(f"QR codes: {path}" + ("" if shown else " (open it yourself: no image viewer found)"))
-        print(f"delete it once scanned: rm {path}")
+    else:
+        print(setup(env_file, args.server, args.new)[1])
     print("restart phone alerts (alerts off, then on) for a running watcher to use new topics")

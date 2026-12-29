@@ -75,3 +75,20 @@ def test_terminal_refused_when_output_is_not_a_terminal(tmp_path):
 def test_server_must_be_a_url(tmp_path):
     with pytest.raises(SystemExit, match="--server"):
         ntfysetup.main(["--server", "ntfy.sh"], env_file=tmp_path / "env")
+
+
+def test_alerts_setup_reports_without_topics_and_uses_them_at_once(tmp_path, monkeypatch):
+    import asyncio
+
+    from k2_mcp import server
+
+    env = tmp_path / "env"
+    monkeypatch.setattr(config, "ENV_FILE", env)
+    monkeypatch.setattr(ntfysetup, "open_image", lambda p: True)
+    monkeypatch.delenv("K2_NTFY", raising=False)
+    out = asyncio.run(server.alerts("setup"))
+    urls = config.parse(env.read_text())
+    assert "alerts: new topic" in out and "opened on this computer's screen" in out
+    for url in urls.values():
+        assert url.rsplit("/", 1)[1] not in out
+    assert ntfysetup.os.environ[ALERTS] == urls[ALERTS]
