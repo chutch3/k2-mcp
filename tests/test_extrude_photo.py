@@ -179,3 +179,48 @@ def test_extrude_raise_bed_hot_refusal_mentions_hot_home(monkeypatch, printer):
     out = asyncio.run(server.extrude(50, 2, photo=True, raise_bed=True))
     assert "hot_home=True" in out and "without raise_bed" in out
     assert printer == []
+
+
+WIPE = "BOX_GO_TO_EXTRUDE_POS\nBOX_NOZZLE_CLEAN"
+
+
+def test_hot_nozzle_is_wiped_and_left_alone(printer):
+    out = asyncio.run(server.clean_nozzle())
+    assert printer == [WIPE]
+    assert out == "nozzle wiped at the purge spot"
+
+
+def test_cold_nozzle_heats_wipes_and_turns_off(monkeypatch, printer):
+    monkeypatch.setattr(server, "_idle_state", idle(nozzle=30, target=0))
+    out = asyncio.run(server.clean_nozzle(nozzle=245))
+    assert printer == ["M109 S245", WIPE, "M104 S0"]
+    assert "heater off again" in out
+
+
+def test_cold_nozzle_without_a_temperature_is_refused(monkeypatch, printer):
+    monkeypatch.setattr(server, "_idle_state", idle(nozzle=30, target=0))
+    out = asyncio.run(server.clean_nozzle())
+    assert out.startswith("refused: the nozzle is 30°C, too cool to wipe; give nozzle=")
+    assert printer == []
+    assert asyncio.run(server.clean_nozzle(nozzle=120)).startswith("refused: nozzle must be 180")
+
+
+def test_refused_without_xy_homed(monkeypatch, printer):
+    monkeypatch.setattr(server, "_idle_state", idle(homed="z"))
+    assert "X and Y not homed" in asyncio.run(server.clean_nozzle())
+    assert printer == []
+
+
+def test_heater_off_even_when_the_wipe_fails(monkeypatch, printer):
+    monkeypatch.setattr(server, "_idle_state", idle(nozzle=30, target=0))
+
+    async def gcode(script: str, wait: float = 120) -> str:
+        printer.append(script)
+        if script.startswith("BOX_"):
+            raise RuntimeError("no box")
+        return "ok"
+
+    monkeypatch.setattr(server, "_gcode", gcode)
+    out = asyncio.run(server.clean_nozzle(nozzle=245))
+    assert out == "nozzle wipe failed (no box)"
+    assert printer[-1] == "M104 S0"

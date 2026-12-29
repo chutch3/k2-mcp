@@ -754,7 +754,7 @@ async def _home_missing(st: dict, need: str, hot_home: bool) -> tuple[str | None
                     return "homing X and Y was still running after 3 minutes; check the printer", ""
                 missing -= {"x", "y"}
             try:
-                done = await _gcode("BOX_GO_TO_EXTRUDE_POS\nBOX_NOZZLE_CLEAN", 120)
+                done = await _gcode(WIPE, 120)
                 note = "wiped the nozzle and homed hot" if done is not None else "homed hot"
             except RuntimeError as e:
                 note = f"homed hot (the nozzle wipe failed: {e})"
@@ -1027,6 +1027,8 @@ async def unload() -> str:
 # crop that shows it with a test strand hanging below it (measured on a K2 with the stock camera)
 STRAND_VIEW = {"cx": 0.49, "cy": 0.58, "zoom": 2.5}
 MOISTURE_MAX_MM, MOISTURE_MIN_C = 100, 180
+CLEAN_MIN_C = 180  # note: below this the plastic on the nozzle is too stiff to wipe off
+WIPE = "BOX_GO_TO_EXTRUDE_POS\nBOX_NOZZLE_CLEAN"
 # note: raise_bed brings the bed this close under the nozzle so the strand coils onto the lit plate;
 # Z is homed only while the nozzle is below MOISTURE_HOME_MAX_C, since a hot, oozing tip upsets the
 # K2's bed probe; without a known Z to return to, the bed goes back down to MOISTURE_PARK_Z
@@ -1191,7 +1193,7 @@ async def _moisture_cleanup(wipe: bool, heater_off: bool = True) -> str:
     notes = []
     if wipe:
         try:
-            done = await _gcode("BOX_GO_TO_EXTRUDE_POS\nBOX_NOZZLE_CLEAN", 120)
+            done = await _gcode(WIPE, 120)
             notes.append(
                 "nozzle wiped at the purge spot" if done is not None else f"nozzle wipe: {STILL_RUNNING}"
             )
@@ -1206,6 +1208,54 @@ async def _moisture_cleanup(wipe: bool, heater_off: bool = True) -> str:
         notes.append("heater off")
     except RuntimeError as e:
         notes.append(f"turning the heater off failed ({e}); turn it off at the screen")
+    return "; ".join(notes)
+
+
+@mcp.tool()
+@_serial
+async def clean_nozzle(nozzle: float | None = None, filament: str = "") -> str:
+    """Wipe the nozzle on the printer's silicone wiper at the purge spot, with the firmware's own
+    routine (BOX_GO_TO_EXTRUDE_POS + BOX_NOZZLE_CLEAN, the wipe a print starts with), e.g. after
+    a test strand or before a print. Only when no print or screen routine runs and X and Y are
+    homed. A nozzle already at 180°C or more is wiped as it is and its heater left alone; a cooler
+    one is first heated to nozzle °C (or the calibrated temperature of filament=) and turned off
+    again afterwards. It only wipes off soft ooze: hard or burnt buildup needs a brass brush on the
+    hot nozzle, which the user does by hand."""
+    st, refusal = await _idle_state()
+    if st["ps"]["state"] in ("printing", "paused"):
+        return "refused: a print is active"
+    if refusal:
+        return refusal
+    if not {"x", "y"} <= set(st["s"]["toolhead"].get("homed_axes", "")):
+        return "refused: X and Y not homed (home first with gcode('G28 X Y'))"
+    hot = st["s"]["extruder"]["temperature"]
+    heated = None
+    if hot < CLEAN_MIN_C:
+        temp = _moisture_temp(filament, nozzle)
+        if isinstance(temp, str):
+            return temp.replace("refused:", f"refused: the nozzle is {hot:.0f}°C, too cool to wipe;", 1)
+        if not CLEAN_MIN_C <= temp <= MAX_NOZZLE:
+            return f"refused: nozzle must be {CLEAN_MIN_C}–{MAX_NOZZLE}°C"
+        heated = temp
+    notes = []
+    try:
+        if heated is not None and await _gcode(f"M109 S{heated:g}", 600) is None:
+            return f"the nozzle hadn't reached {heated:g}°C after 10 minutes; check the printer"
+        try:
+            done = await _gcode(WIPE, 120)
+        except RuntimeError as e:
+            return f"nozzle wipe failed ({e})"
+        notes.append(
+            "nozzle wiped at the purge spot" if done is not None else f"nozzle wipe: {STILL_RUNNING}"
+        )
+    finally:
+        if heated is not None:
+            with anyio.CancelScope(shield=True):
+                try:
+                    await _gcode("M104 S0", 15)
+                    notes.append(f"heated to {heated:g}°C for it, heater off again")
+                except RuntimeError as e:
+                    notes.append(f"turning the heater off failed ({e}); turn it off at the screen")
     return "; ".join(notes)
 
 
