@@ -31,7 +31,7 @@ to localhost only. The `snapshot` tool starts the bridge when it's needed.
 
 | tool | what it does |
 |---|---|
-| `status` | state, file, progress, layer (from the printer), time left, temperatures, CFS slot colours, error flags |
+| `status` | state, file, progress, layer (from the printer), time left, temperatures, CFS slot colours and materials (up to 4 units) or the spool holder, error flags |
 | `wait` | block until `hot` (heaters at target), `bed_soaked`, `first_layer`, `paused`, `done` or any change; returns early on errors |
 | `heat`, `move_bed` | set bed/nozzle targets (bounded); move the bed when idle |
 | `move`, `extrude` | move the toolhead to a named spot or X/Y within the axis limits; push or retract filament through a hot nozzle |
@@ -39,7 +39,7 @@ to localhost only. The `snapshot` tool starts the bridge when it's needed.
 | `snapshot`, `light` | camera frame (optional zoom/crop; `inspect=True` brings the bed up into view after a print, see below); chamber light |
 | `timelapses`, `download_timelapse` | list and download the printer's own timelapse videos |
 | `files`, `upload`, `history` | G-code on the printer, upload (optionally start), past jobs |
-| `check_gcode` | read a local sliced file before printing: time, filament per CFS slot and temperatures, the settings that change part size (flow, fan, hole/contour/elephant-foot compensation, shrinkage), brim/supports, retraction, z-hop and wipe on loops, each part's base, height and brim, with warnings, including a filament that doesn't match its calibration; with `project=` the `.3mf` it came from, also the settings made on single parts and the presets the project stores |
+| `check_gcode` | read a local sliced file before printing: time, filament per CFS slot and temperatures, the settings that change part size (flow, fan, hole/contour/elephant-foot compensation, shrinkage), brim/supports, retraction, z-hop and wipe on loops, each part's base, height and brim, with warnings, including a filament that doesn't match its calibration, and (printer reachable) a tool whose CFS slot is missing, empty or holds another material; with `project=` the `.3mf` it came from, also the settings made on single parts and the presets the project stores |
 | `measure_gcode` | sizes a slice will print at one height: each part's outside there and overall, and its holes (round, hex across flats, or slot), after the slicer's compensation |
 | `calibration_math` | new flow ratio from a flow ratio pass, hole compensation from the tolerance test, with what the test's labels mean |
 | `calibration` | keep the settings each filament was calibrated to (flow ratio, fan, hole compensation, retraction, z-hop, ...) on this computer, so `check_gcode` can warn when a slice drifts from them |
@@ -71,24 +71,56 @@ stores (OrcaSlicer loads those when it opens the project, in place of your saved
 
 ## Command-line tools
 
+`k2-mcp` with no arguments runs the MCP server. Its subcommands are for people, status bars
+and scripts:
+
 ```sh
-uv run k2-watch --until done --progress 25   # one line per event: first layer, pauses, errors, finish
-uv run k2-snap                               # camera preview in the terminal
-uv run k2-snap --live                        # live video in the browser
+uv run k2-mcp status                          # K2 ▕████████▋     ▏43% · L44/158 · 23m left · 245/70°C · ▸ PLA  PETG ...
+uv run k2-mcp status --plain                  # the slots as text: ▸A:PLA B:PETG C:- D:PLA
+uv run k2-mcp status --json                   # the same as JSON
+uv run k2-mcp watch --until done --progress 25   # one line per event: first layer, pauses, errors, finish
+uv run k2-mcp snap                            # camera preview in the terminal
+uv run k2-mcp snap --live                     # live video in the browser
 ```
 
-`k2-watch` subscribes to Moonraker's websocket, so events arrive as they happen. It's
+### Progress in a status bar
+
+`k2-mcp status` prints one line and always exits 0. When the printer can't be reached it
+prints `K2 offline`, so anything that runs a command on a timer can show it.
+
+At the end of the line each CFS slot is a block in its filament's colour with the material written
+on it (dimmed with `-` when empty). With two CFS units the names shrink to 4 letters, and with
+three or four (up to 16 slots) the blocks are colour only, except the slot in use, which keeps its
+full name. With no CFS it shows the spool holder, if its colour is set on the touchscreen. During a
+print `▸` marks the slot the file feeds from. The printer doesn't report which slot is loaded at
+other times, so nothing is marked then. The colours and materials come from the CFS, so after
+swapping a spool by hand, set the slot on the touchscreen. The blocks use 24-bit colour codes; where
+those don't show (tmux status bars, `watch` without `-c`), use `--plain`. Some examples:
+
+```sh
+# Claude Code: ~/.claude/settings.json
+"statusLine": {"type": "command", "command": "uv run --directory /path/to/k2-mcp k2-mcp status"}
+
+# tmux: ~/.tmux.conf
+set -g status-right '#(uv run --directory /path/to/k2-mcp k2-mcp status --plain)'
+set -g status-interval 10
+
+# a spare terminal
+watch -c -n 10 uv run --directory /path/to/k2-mcp k2-mcp status
+```
+
+`k2-mcp watch` subscribes to Moonraker's websocket, so events arrive as they happen. It's
 designed to run as a background task an agent can react to.
 
 ### Phone alerts (optional)
 
-`k2-watch` can push events to your phone through [ntfy](https://ntfy.sh). Install the ntfy
+`k2-mcp watch` can push events to your phone through [ntfy](https://ntfy.sh). Install the ntfy
 app, subscribe to a long random topic name (on the public server the name is the only
 protection), and pass the topic URL:
 
 ```sh
 export K2_NTFY=https://ntfy.sh/k2-some-long-random-name
-uv run k2-watch --until done
+uv run k2-mcp watch --until done
 ```
 
 | Event | Priority |
@@ -104,7 +136,7 @@ into the CFS, so it's only logged (`filament unloaded`), not sent.
 For a self-hosted ntfy server with access control, set `K2_NTFY_TOKEN` to an access token.
 
 To keep the topic out of shell history and agent commands, put it in a private settings file
-instead. `k2-watch` and the MCP server read `K2_*` lines from `~/.config/k2-mcp/env` (or
+instead. `k2-mcp watch` and the MCP server read `K2_*` lines from `~/.config/k2-mcp/env` (or
 `$K2_CONFIG_DIR/env`); variables already set in the environment win, and the file is ignored
 unless only you can read it:
 
@@ -115,7 +147,7 @@ mkdir -p ~/.config/k2-mcp
 
 From an agent, set `K2_NTFY` in that file or the MCP server's environment and use the tools instead:
 
-- `alerts("on")` starts `k2-watch` in the background for the current or next print. It
+- `alerts("on")` starts `k2-mcp watch` in the background for the current or next print. It
   outlives the agent session, stops when the print ends, and (on Linux, `keep_awake=True`)
   keeps the computer from sleeping until then. `alerts("status")` shows the latest events,
   `alerts("off")` stops it.

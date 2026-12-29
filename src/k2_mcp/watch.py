@@ -1,14 +1,14 @@
-"""k2-watch: stream K2 printer events (one line each) from Moonraker's websocket.
+"""k2-mcp watch: stream K2 printer events (one line each) from Moonraker's websocket.
 
 Meant to run as a background task: every line is an event worth reacting to, and it
 exits when the --until event happens or the print ends/fails.
 
-  k2-watch --until done           # default: until the print finishes, fails or is cancelled
-  k2-watch --until first_layer
-  k2-watch --until bed_soaked --soak 15
-  k2-watch --until any            # exit on the first event
-  k2-watch --progress 25          # also report every 25 %
-  k2-watch --ntfy https://ntfy.sh/your-topic   # also push alerts to your phone (or set K2_NTFY)
+  k2-mcp watch --until done           # default: until the print finishes, fails or is cancelled
+  k2-mcp watch --until first_layer
+  k2-mcp watch --until bed_soaked --soak 15
+  k2-mcp watch --until any            # exit on the first event
+  k2-mcp watch --progress 25          # also report every 25 %
+  k2-mcp watch --ntfy https://ntfy.sh/your-topic   # also push alerts to your phone (or set K2_NTFY)
 """
 
 import argparse
@@ -287,8 +287,10 @@ async def watch(args) -> int:
     return 0
 
 
-def main() -> None:
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(
+        prog="k2-mcp watch", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     p.add_argument(
         "--until",
         default="done",
@@ -318,7 +320,7 @@ def main() -> None:
         metavar="URL",
         help="push alerts to this ntfy topic URL (default: $K2_NTFY; $K2_NTFY_TOKEN for a private server)",
     )
-    args = p.parse_args()
+    args = p.parse_args(argv)
     global NOTIFY
     NOTIFY = Ntfy.from_env(args.ntfy)
     if not HOST:

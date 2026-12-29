@@ -22,7 +22,7 @@ import httpx
 from mcp.server.mcpserver import Image, MCPServer
 
 from k2_mcp import calibration as calib
-from k2_mcp import calmath, config, projectfile
+from k2_mcp import calmath, cfs, config, projectfile
 from k2_mcp.creality import CREALITY_ERRORS, creality, creality_set
 from k2_mcp.gcodecheck import check, parents, presets, settings, used_slots
 from k2_mcp.gcodefeatures import features
@@ -200,11 +200,6 @@ def _hms(sec) -> str:
     return f"{sec // 3600}h{sec % 3600 // 60:02d}m"
 
 
-def _hex(v: str) -> str:
-    """CFS colour value to hex: '0fc9da9' -> #FC9DA9."""
-    return "#" + v[-6:].upper() if v and v not in ("-1", "None") and len(v) >= 6 else "-"
-
-
 CR_MAX_AGE_S = 10.0
 # note: (when it was read, the Creality websocket's pushed status); reading it takes ~2 s
 _cr_cache: tuple[float, dict] | None = None
@@ -236,6 +231,7 @@ async def _state(cr_age: float | None = CR_MAX_AGE_S) -> dict:
         "heater_bed",
         "toolhead",
         "box",
+        "filament_rack",
         "pause_resume",
         "idle_timeout",
         "temperature_sensor chamber_temp",
@@ -246,20 +242,29 @@ async def _state(cr_age: float | None = CR_MAX_AGE_S) -> dict:
     return {"s": s, "ps": ps, "meta": meta, "cr": cr}
 
 
-def _cfs_lines(box: dict) -> list[str]:
+def _cfs_lines(box: dict, rack: dict | None = None) -> list[str]:
     out = []
-    for unit in ("T1", "T2", "T3", "T4"):
-        u = box.get(unit) or {}
-        cols = u.get("color_value") or []
-        if not cols or all(c in ("-1", None) for c in cols):
+    found = cfs.slots(box, rack)
+    for n, unit in enumerate(cfs.UNITS, 1):
+        mine = [x for x in found if x["unit"] == n]
+        if not mine:
             continue
-        slots = " ".join(f"{'ABCD'[i]}={_hex(c)}" for i, c in enumerate(cols))
+        slots = " ".join(
+            f"{x['slot'][2]}={x['colour'] or '-'}" + (f" {x['material']}" if x["material"] else "")
+            for x in mine
+        )
+        u = box.get(unit) or {}
         extra = []
         if u.get("temperature") not in (None, "-1"):
             extra.append(f"{u['temperature']}°C")
         if u.get("dry_and_humidity") not in (None, "-1"):
             extra.append(f"RH {u['dry_and_humidity']}%")
         out.append(f"CFS {unit}: {slots}" + (f" ({', '.join(extra)})" if extra else ""))
+    spool = [x for x in found if x["slot"] == cfs.SPOOL]
+    if spool:
+        out.append(f"spool holder: {spool[0]['colour'] or 'colour not set'}")
+    elif not out:
+        out.append("CFS: none connected")
     return out
 
 
@@ -296,7 +301,7 @@ def _format(st: dict) -> str:
         f"{bed['target']:.0f}°C | chamber {ch.get('temperature', 0):.0f}°C"
         f" | homed '{th.get('homed_axes', '')}'"
     )
-    lines += _cfs_lines(s.get("box", {}))
+    lines += _cfs_lines(s.get("box", {}), s.get("filament_rack"))
     err = (st.get("cr") or {}).get("err") or {}
     if err.get("errcode") or err.get("key"):
         lines.append(
@@ -892,7 +897,10 @@ async def check_gcode(path: str, project: str = "") -> str:
     (flow ratio, fan, hole/contour/elephant-foot compensation, shrinkage), bed type, brim, supports,
     retraction, z-hop and wipe on loops, whether it starts with a tool change, and each part's base,
     height and brim. Warns about e.g. a tall narrow part without enough brim, and a filament whose
-    settings differ from its calibration (see calibration) or that was never calibrated.
+    settings differ from its calibration (see calibration) or that was never calibrated. With the
+    printer reachable it also checks each tool against its CFS slot (up to 4 units, or none and the
+    spool holder): a missing unit, an empty slot or another material is a warning, another colour or
+    variant a note.
     project= the .3mf it was sliced from also lists settings made on single parts (which the G-code
     doesn't hold, e.g. a model's required hole compensation) and the presets the project stores."""
     p = _gcode_path(path)
@@ -904,8 +912,15 @@ async def check_gcode(path: str, project: str = "") -> str:
     except RuntimeError as e:
         records, bad, note = None, [], f"\n(calibration not checked: {e})"
     skipped = f"calibration entries skipped because they aren't readable: {', '.join(bad)}" if bad else ""
+    loaded = None
     try:
-        out = await asyncio.to_thread(check, p, records, skipped)
+        q = await asyncio.wait_for(_query("box", "filament_rack"), timeout=8)
+        loaded = (q.get("box") or {}, q.get("filament_rack") or {})
+    except Exception as e:  # noqa: BLE001
+        # important: the file check works offline; only the CFS comparison needs the printer
+        note += f"\n(CFS not checked: the printer didn't answer: {e or 'no reply in 8 s'})"
+    try:
+        out = await asyncio.to_thread(check, p, records, skipped, loaded)
     except Exception as e:  # noqa: BLE001
         # important: a bad calibration entry must never stop the slice check itself
         records, note = None, f"\n(calibration not checked: {e})"

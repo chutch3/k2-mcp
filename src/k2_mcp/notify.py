@@ -1,4 +1,4 @@
-"""Phone alerts for k2-watch events through ntfy (https://ntfy.sh or a self-hosted server)."""
+"""Phone alerts for k2-mcp watch events through ntfy (https://ntfy.sh or a self-hosted server)."""
 
 import asyncio
 import os

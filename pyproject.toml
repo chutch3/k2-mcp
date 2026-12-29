@@ -13,9 +13,7 @@ dependencies = [
 ]
 
 [project.scripts]
-k2-mcp = "k2_mcp.server:main"
-k2-watch = "k2_mcp.watch:main"
-k2-snap = "k2_mcp.snap:main"
+k2-mcp = "k2_mcp.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.13.13,<0.14.0"]
@@ -51,7 +49,7 @@ extend-select = [
 ignore = ["ASYNC109", "ASYNC240", "TD003"]
 
 [tool.ruff.lint.per-file-ignores]
-# k2-snap and k2-watch are CLIs: printing is their output (notify reports failed alerts on stderr).
+# k2-mcp snap and k2-mcp watch are CLIs: printing is their output (notify reports failed alerts on stderr).
 "src/k2_mcp/snap.py" = ["T201"]
 "src/k2_mcp/watch.py" = ["T201"]
 "src/k2_mcp/notify.py" = ["T201"]
