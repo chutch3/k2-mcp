@@ -61,6 +61,7 @@ def test_preset_name_with_a_comma_lines_up_with_its_slot(gcode):
         gcode(
             filament_settings_id='"PETG, CF @K2";"PLA @System"',
             inherits_group='"0.2mm Std @K2";"PETG CF @System";;"K2 0.4 nozzle"',
+            enable_pressure_advance="1,1",
         ),
         {"PETG, CF @K2": calib.stamp({"flow_ratio": 0.812})},
     )

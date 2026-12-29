@@ -28,10 +28,11 @@ import time
 from pathlib import Path
 from urllib.parse import quote
 
-from k2_mcp import cfs
+from k2_mcp import cfs, logs
 
 BLOCKS = " ▏▎▍▌▋▊▉█"
 OFFLINE = {"state": "offline"}
+KLIPPER_REASON_CHARS = 40
 CR_KEEP_S = 60
 
 
@@ -119,6 +120,10 @@ def facts(st: dict, cr_age: float = 0) -> dict:
     }
     if ps.get("message"):
         out["message"] = ps["message"]
+    wh = s.get("webhooks") or {}
+    if wh.get("state") not in (None, "ready"):
+        out["klipper"] = wh["state"]
+        out["klipper_reason"] = logs.klipper_reason(wh.get("state_message", ""))
     found = cfs.slots(s.get("box"), s.get("filament_rack"))
     if found:
         out["cfs"] = [{k: x[k] for k in ("slot", "unit", "colour", "material")} for x in found]
@@ -173,6 +178,10 @@ def line(f: dict, width: int = 14, plain: bool = False) -> str:
 def _line(f: dict, width: int) -> str:
     state = f["state"]
     temps = f"{f['nozzle']}/{f['bed']}°C"
+    if f.get("klipper"):
+        # note: the print state is stale then, so show only what's wrong
+        why = f.get("klipper_reason") or ""
+        return f"K2 klipper {f['klipper']}" + (f": {why[:KLIPPER_REASON_CHARS]}" if why else "")
     if state in ("printing", "paused"):
         prog = f.get("progress", 0)
         parts = [f"K2{' ⏸' if state == 'paused' else ''} ▕{bar(prog, width)}▏{prog * 100:.0f}%"]

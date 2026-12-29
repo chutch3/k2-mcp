@@ -31,7 +31,7 @@ to localhost only. The `snapshot` tool starts the bridge when it's needed.
 
 | tool | what it does |
 |---|---|
-| `status` | state, file, progress, layer (from the printer), time left, temperatures, CFS slot colours and materials (up to 4 units) or the spool holder, error flags |
+| `status` | state, file, progress, layer (from the printer), time left, temperatures, live pressure advance, CFS slot colours and materials (up to 4 units) or the spool holder, error flags; Klipper's own state and reason when it isn't ready (after a shutdown the print state is stale), and when a touchscreen routine is running |
 | `wait` | block until `hot` (heaters at target), `bed_soaked`, `first_layer`, `paused`, `done` or any change; returns early on errors |
 | `heat`, `move_bed` | set bed/nozzle targets (bounded); move the bed when idle |
 | `move`, `extrude` | move the toolhead to a named spot or X/Y within the axis limits; push or retract filament through a hot nozzle |
@@ -40,12 +40,14 @@ to localhost only. The `snapshot` tool starts the bridge when it's needed.
 | `snapshot`, `light` | camera frame (optional zoom/crop; `inspect=True` brings the bed up into view after a print, see below); chamber light |
 | `timelapses`, `download_timelapse` | list and download the printer's own timelapse videos |
 | `files`, `upload`, `history` | G-code on the printer, upload (optionally start), past jobs |
-| `check_gcode` | read a local sliced file before printing: time, filament per CFS slot and temperatures, the settings that change part size (flow, fan, hole/contour/elephant-foot compensation, shrinkage), brim/supports, retraction, z-hop and wipe on loops, each part's base, height and brim, with warnings, including a filament that doesn't match its calibration, and (printer reachable) a tool whose CFS slot is missing, empty or holds another material; with `project=` the `.3mf` it came from, also the settings made on single parts and the presets the project stores |
+| `check_gcode` | read a local sliced file before printing: time, filament per CFS slot and temperatures, the settings that change part size (flow, fan, hole/contour/elephant-foot compensation, shrinkage), brim/supports, retraction, z-hop and wipe on loops, each part's base, height and brim, with warnings, including a filament that doesn't match its calibration, and (printer reachable) a tool whose CFS slot is missing, empty or holds another material, and a filament whose slice leaves pressure advance to whatever the printer holds (with that value); with `project=` the `.3mf` it came from, also the settings made on single parts and the presets the project stores |
 | `measure_gcode` | sizes a slice will print at one height: each part's outside there and overall, and its holes (round, hex across flats, or slot), after the slicer's compensation |
 | `calibration_math` | new flow ratio from a flow ratio pass, hole compensation from the tolerance test, with what the test's labels mean |
 | `calibration` | keep the settings each filament was calibrated to (flow ratio, fan, hole compensation, retraction, z-hop, ...) on this computer, so `check_gcode` can warn when a slice drifts from them |
-| `diagnose` | recent errors from the console (timestamped, optionally only the last N minutes) and `klippy.log`, with known K2 codes explained |
-| `gcode` | raw G-code, with config-changing commands blocked |
+| `diagnose` | recent errors from the console (timestamped, optionally only the last N minutes) and `klippy.log`, with known K2 codes explained; the latest shutdown: when, why, errors in the 30 s before, and which apps connected just before (an emergency stop tapped on a phone's web page shows up here) |
+| `restart_firmware` | restart Klipper (`FIRMWARE_RESTART`) to clear a shutdown; refused during a print or screen routine on a ready printer, waits until ready; heaters go off and axes need homing |
+| `printer_config` | read the printer's loaded Klipper configuration (read-only): every section grouped by kind, or one section or setting by exact or partial name, e.g. `printer_config("chamber")` or `printer_config("extruder", "max_temp")`; long macro bodies cut unless `full=True`, password-like keys hidden |
+| `gcode` | raw G-code, with config-changing commands (and `FIRMWARE_RESTART`, see `restart_firmware`) blocked |
 
 `heat`, `move_bed`, `move`, `extrude`, `load` and `unload` refuse while the printer is busy outside a print, which is what a touchscreen Load, Unload or Flush looks like, so they never fight a routine started on the screen. Commands from this server run one at a time: calls made together queue in order instead of refusing each other, and turning heaters off or cancelling always goes through.
 
