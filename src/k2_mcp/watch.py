@@ -22,7 +22,7 @@ import time
 import httpx
 import websockets
 
-from k2_mcp import config
+from k2_mcp import config, logs
 from k2_mcp.gcodefile import layer_offset
 from k2_mcp.notify import Ntfy
 
@@ -62,6 +62,17 @@ def merge(dst: dict, src: dict) -> None:
             dst.setdefault(k, {}).update(v)
         else:
             dst[k] = v
+
+
+async def klipper_why(fallback: str) -> str:
+    """Klipper's reason for stopping (e.g. an emergency stop from a web page), or `fallback`."""
+    try:
+        async with httpx.AsyncClient(timeout=5) as c:
+            r = await c.get(f"{HTTP}/printer/info")
+        reason = logs.klipper_reason(r.json()["result"].get("state_message", ""))
+    except (httpx.HTTPError, ValueError, KeyError):
+        return fallback
+    return f"{fallback}: {reason} (diagnose says more)" if reason else fallback
 
 
 async def metadata(filename: str) -> dict:
@@ -275,7 +286,7 @@ async def watch(args) -> int:
                     elif m.get("method") == "notify_gcode_response":
                         w.console(m["params"][0])
                     elif m.get("method") in ("notify_klippy_shutdown", "notify_klippy_disconnected"):
-                        w.finish("klipper down", m["method"].split("_", 2)[-1])
+                        w.finish("klipper down", await klipper_why(m["method"].split("_", 2)[-1]))
                     if w.done:
                         break
         except (TimeoutError, OSError, websockets.WebSocketException) as e:

@@ -22,7 +22,7 @@ import httpx
 from mcp.server.mcpserver import Image, MCPServer
 
 from k2_mcp import calibration as calib
-from k2_mcp import calmath, cfs, config, projectfile
+from k2_mcp import calmath, cfs, config, logs, projectfile
 from k2_mcp.creality import CREALITY_ERRORS, creality, creality_set
 from k2_mcp.gcodecheck import check, parents, presets, settings, used_slots
 from k2_mcp.gcodefeatures import features
@@ -235,6 +235,7 @@ async def _state(cr_age: float | None = CR_MAX_AGE_S) -> dict:
         "pause_resume",
         "idle_timeout",
         "temperature_sensor chamber_temp",
+        "webhooks",
     )
     ps = s["print_stats"]
     meta = await _metadata(ps.get("filename", ""))
@@ -273,6 +274,20 @@ def _format(st: dict) -> str:
     ex, bed, th = s["extruder"], s["heater_bed"], s["toolhead"]
     ch = s.get("temperature_sensor chamber_temp", {})
     lines = [f"state: {ps['state']}" + (f" — {ps['message']}" if ps.get("message") else "")]
+    wh = s.get("webhooks") or {}
+    if wh.get("state") not in (None, "ready"):
+        # important: after a shutdown print_stats keeps its last state, so a dead printer reads "paused"
+        reason = logs.klipper_reason(wh.get("state_message", ""))
+        lines.insert(
+            0,
+            f"klipper: {wh['state']}"
+            + (f" — {reason}" if reason else "")
+            + "; the state below is from before it (diagnose says why; restart_firmware clears it)",
+        )
+    elif "idle_timeout" in s and _busy({"ps": ps, "s": s}):
+        lines.append(
+            "busy: commands are running outside a print (a touchscreen Load, Unload or Flush, or another app)"
+        )
     if ps.get("filename"):
         prog = s["virtual_sdcard"].get("progress", 0) or 0
         line = (
@@ -300,6 +315,7 @@ def _format(st: dict) -> str:
         f"nozzle {ex['temperature']:.0f}/{ex['target']:.0f}°C | bed {bed['temperature']:.0f}/"
         f"{bed['target']:.0f}°C | chamber {ch.get('temperature', 0):.0f}°C"
         f" | homed '{th.get('homed_axes', '')}'"
+        + (f" | PA {ex['pressure_advance']:g}" if ex.get("pressure_advance") is not None else "")
     )
     lines += _cfs_lines(s.get("box", {}), s.get("filament_rack"))
     err = (st.get("cr") or {}).get("err") or {}
@@ -312,8 +328,48 @@ def _format(st: dict) -> str:
 
 @mcp.tool()
 async def status() -> str:
-    """One compact snapshot: print state/file/progress/ETA/layer, temps, CFS slot colours."""
+    """One compact snapshot: Klipper's state when it isn't ready, print state/file/progress/ETA/layer,
+    temps, live pressure advance, CFS slot colours, and whether a screen routine is running."""
     return _format(await _state())
+
+
+RESTART_WAIT_S, RESTART_SETTLE_S = 90, 15
+
+
+@mcp.tool()
+@_serial
+async def restart_firmware() -> str:
+    """Restart Klipper and the printer's boards (FIRMWARE_RESTART), e.g. to clear a shutdown that
+    status shows as "klipper: shutdown". Only when the user asks for it: the heaters go off and no
+    axis stays homed. Refused while a print or a screen routine runs on a printer that is ready."""
+    global _running
+    q = await _query("webhooks", "print_stats", "idle_timeout")
+    if (q.get("webhooks") or {}).get("state") == "ready":
+        if q["print_stats"]["state"] in ("printing", "paused"):
+            return "refused: a print is active and Klipper is fine; cancel the print first if it has to go"
+        if _busy({"ps": q["print_stats"], "s": q}):
+            return BUSY
+    await _req("POST", "/printer/firmware_restart", tries=1, timeout=30)
+    _running = None
+    sent, state, reason = time.monotonic(), "?", ""
+    while time.monotonic() - sent < RESTART_WAIT_S:
+        await asyncio.sleep(3)
+        try:
+            info = (await _req("GET", "/printer/info", tries=1, timeout=5)).json()["result"]
+        except (RuntimeError, ValueError, KeyError):
+            continue  # note: Klipper and Moonraker drop the connection while restarting
+        state, reason = info.get("state", "?"), logs.klipper_reason(info.get("state_message", ""))
+        if state == "ready":
+            return "Klipper restarted and is ready; heaters are off and no axis is homed\n" + _format(
+                await _state(None)
+            )
+        # note: right after the request Klipper can still report its old shutdown for a moment
+        if state in ("error", "shutdown") and time.monotonic() - sent > RESTART_SETTLE_S:
+            return f"Klipper restarted but is {state}" + (f": {reason}" if reason else "") + "; run diagnose"
+    return (
+        f"restart sent; Klipper wasn't ready after {RESTART_WAIT_S} s (last state: {state}); "
+        "check the printer"
+    )
 
 
 PROJECT = Path(__file__).resolve().parents[2]
@@ -1019,15 +1075,16 @@ async def check_gcode(path: str, project: str = "") -> str:
     except RuntimeError as e:
         records, bad, note = None, [], f"\n(calibration not checked: {e})"
     skipped = f"calibration entries skipped because they aren't readable: {', '.join(bad)}" if bad else ""
-    loaded = None
+    loaded, live_pa = None, None
     try:
-        q = await asyncio.wait_for(_query("box", "filament_rack"), timeout=8)
+        q = await asyncio.wait_for(_query("box", "filament_rack", "extruder"), timeout=8)
         loaded = (q.get("box") or {}, q.get("filament_rack") or {})
+        live_pa = (q.get("extruder") or {}).get("pressure_advance")
     except Exception as e:  # noqa: BLE001
         # important: the file check works offline; only the CFS comparison needs the printer
         note += f"\n(CFS not checked: the printer didn't answer: {e or 'no reply in 8 s'})"
     try:
-        out = await asyncio.to_thread(check, p, records, skipped, loaded)
+        out = await asyncio.to_thread(check, p, records, skipped, loaded, live_pa)
     except Exception as e:  # noqa: BLE001
         # important: a bad calibration entry must never stop the slice check itself
         records, note = None, f"\n(calibration not checked: {e})"
@@ -1197,9 +1254,41 @@ async def history(limit: int = 5) -> str:
     return "\n".join(out) or "no jobs"
 
 
+LOG_CHUNK, LOG_MAX_CHUNKS, MOONRAKER_LOG_BYTES = 4_000_000, 8, 1_000_000
+
+
+async def _log_tail(name: str, nbytes: int) -> tuple[str, int]:
+    """The last nbytes of a printer log and the file's size (0 when the printer didn't say)."""
+    r = await _req("GET", f"/server/files/{name}", headers={"Range": f"bytes=-{nbytes}"}, timeout=60)
+    total = r.headers.get("content-range", "").rpartition("/")[2]
+    return r.text, int(total) if total.isdigit() else 0
+
+
+async def _shutdown_story(klippy: str, size: int) -> str:
+    """The latest shutdown in klippy.log, reading further back in chunks until one turns up."""
+    text, start = klippy, max(size - LOG_CHUNK, 0)
+    for _ in range(LOG_MAX_CHUNKS - 1):
+        if logs.SHUTDOWN in text or start <= 0:
+            break
+        lo = max(start - LOG_CHUNK, 0)
+        r = await _req(
+            "GET", "/server/files/klippy.log", headers={"Range": f"bytes={lo}-{start - 1}"}, timeout=60
+        )
+        text, start = r.text + text, lo
+    if logs.SHUTDOWN not in text:
+        return f"last shutdown: none in the last {(size - start) / 1e6:.0f} MB of klippy.log"
+    try:
+        moonraker, _ = await _log_tail("moonraker.log", MOONRAKER_LOG_BYTES)
+    except RuntimeError:
+        moonraker = ""
+    return logs.last_shutdown(text, moonraker) or "last shutdown: none found"
+
+
 @mcp.tool()
 async def diagnose(lines: int = 15, since_min: float = 0) -> str:
-    """Recent errors/warnings from the console (with times) and klippy.log, known K2 codes explained.
+    """Recent errors/warnings from the console (with times) and klippy.log, known K2 codes explained,
+    and the latest shutdown: when, Klipper's reason, errors in the 30 s before it, and which apps
+    connected to the printer just before (an emergency stop from a phone's web page shows up here).
     since_min limits the console to the last N minutes, e.g. 10 for "errors in the last 10 minutes"."""
     out = []
     try:
@@ -1216,10 +1305,10 @@ async def diagnose(lines: int = 15, since_min: float = 0) -> str:
     except RuntimeError as e:
         out.append(f"console: {e}")
     try:
-        r = await _req("GET", "/server/files/klippy.log", headers={"Range": "bytes=-300000"}, timeout=30)
+        klippy, size = await _log_tail("klippy.log", LOG_CHUNK)
         bad = [
             line
-            for line in r.text.splitlines()
+            for line in klippy[-300_000:].splitlines()
             if re.search(r"error|exception|shutdown|timeout|key\d{3}", line, re.IGNORECASE)
             and not any(n in line for n in LOG_NOISE)
         ]
@@ -1228,6 +1317,7 @@ async def diagnose(lines: int = 15, since_min: float = 0) -> str:
             if bad
             else "klippy.log: nothing"
         )
+        out.append(await _shutdown_story(klippy, size or len(klippy.encode())))
     except RuntimeError as e:
         out.append(f"klippy.log: {e}")
     text = "\n".join(out)

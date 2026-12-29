@@ -116,11 +116,13 @@ def check(
     records: dict[str, dict] | None = None,
     note: str = "",
     loaded: tuple[dict, dict] | None = None,
+    live_pa: float | None = None,
 ) -> str:
     """Summary of a slice; with `records` (calibration.load()) also how it compares to calibration.
     `note` is added to the warnings, e.g. that some calibration entries couldn't be read.
     `loaded` (Moonraker's box and filament_rack) also checks each tool against what its CFS slot
-    holds."""
+    holds. `live_pa` is the pressure advance the printer holds now, for filaments the slice leaves
+    it to."""
     cfg: dict[str, str] = {}
     tools: list[int] = []
     objs: dict[str, _Obj] = {}
@@ -271,6 +273,17 @@ def check(
     abrasive = [at(types, i) for i in used if re.search(r"CF|GF", at(types, i))]
     if abrasive and cfg.get("nozzle_type", "") == "brass":
         warnings.append(f"{', '.join(abrasive)} is abrasive and the nozzle is set to brass")
+    enabled = _slots(cfg.get("enable_pressure_advance", ""))
+    for i in used:
+        if _known(enabled, i).strip() == "0":
+            # important: the slice then sends no SET_PRESSURE_ADVANCE, and Klipper keeps whatever
+            # the last print or command set, e.g. a PLA value carried over to PETG
+            now = f" (now {live_pa:g})" if live_pa is not None else ""
+            warnings.append(
+                f"slot {slot_name(i)}: pressure advance is off in this slice, so the printer keeps the "
+                f"value it holds when the print starts{now}, perhaps another filament's; calibrate it "
+                "for this filament and turn it on in its preset"
+            )
     if records is not None:
         par = parents(cfg)
         for i in used:
