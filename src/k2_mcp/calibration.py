@@ -26,7 +26,20 @@ SETTINGS = {
     "hole_comp": ("xy_hole_compensation", False, "hole compensation {} mm"),
     "contour_comp": ("xy_contour_compensation", False, "contour compensation {} mm"),
     "elephant_foot": ("elefant_foot_compensation", False, "elephant foot compensation {} mm"),
+    "retraction": ("retraction_length", False, "retraction {} mm"),
+    "z_hop": ("z_hop", False, "z-hop {} mm"),
+    "z_hop_type": ("z_hop_types", False, "z-hop type {}"),
+    "wipe_on_loops": ("wipe_on_loops", False, "wipe on loops {}"),
 }
+# note: printer settings a filament preset can override; its value is "nil" when it doesn't
+FILAMENT_OVERRIDES = {
+    "retraction": "filament_retraction_length",
+    "z_hop": "filament_z_hop",
+    "z_hop_type": "filament_z_hop_types",
+}
+# note: settings kept as text rather than numbers, with the values OrcaSlicer allows
+CHOICES = {"z_hop_type": ("Auto Lift", "Normal Lift", "Slope Lift", "Spiral Lift")}
+SWITCHES = {"wipe_on_loops"}
 # note: what calibration() can save, which is also the order show() prints them in
 NAMES = tuple(SETTINGS)
 
@@ -50,9 +63,9 @@ def _clean(rec: object) -> dict | None:
     if not isinstance(rec, dict):
         return None
     vals = rec.get("values", {})
-    vals = {k: v for k, v in vals.items() if number(v) is not None} if isinstance(vals, dict) else {}
+    vals = {k: value(k, v) for k, v in vals.items()} if isinstance(vals, dict) else {}
     out = {k: v for k, v in rec.items() if k != "values" and isinstance(v, str)}
-    return {**out, "values": {k: number(v) for k, v in vals.items()}}
+    return {**out, "values": {k: v for k, v in vals.items() if v is not None}}
 
 
 def load(path: Path = RECORD) -> dict[str, dict]:
@@ -105,15 +118,31 @@ def number(v: object) -> float | None:
     return f if math.isfinite(f) else None
 
 
-def slot_values(cfg: dict[str, str], slot: int) -> dict[str, float]:
+def value(name: str, v: object) -> float | str | None:
+    """One stored or sliced value in its kind: a number, or for a choice setting one of its choices."""
+    if name in CHOICES:
+        text = str(v).strip()
+        return text if text in CHOICES[name] else None
+    return number(v)
+
+
+def _pick(raw: str, slot: int, per_slot: bool) -> str:
+    parts = [p.strip() for p in raw.split(",")]
+    return parts[slot] if per_slot and slot < len(parts) else parts[0]
+
+
+def slot_values(cfg: dict[str, str], slot: int) -> dict[str, float | str]:
     """The calibrated settings as a slice used them for one filament slot (0-based)."""
     out = {}
     for name, (key, per_slot, _) in SETTINGS.items():
         raw = cfg.get(key)
+        over = cfg.get(FILAMENT_OVERRIDES.get(name, ""))
+        # important: a filament preset's own retraction or z-hop wins over the printer's
+        if over is not None and _pick(over, slot, True) not in ("", "nil"):
+            raw = _pick(over, slot, True)
         if raw is None:
             continue
-        parts = [p.strip() for p in raw.split(",")]
-        v = number(parts[slot] if per_slot and slot < len(parts) else parts[0])
+        v = value(name, _pick(raw, slot, per_slot))
         if v is not None:
             out[name] = v
     # important: pressure advance is only used when enabled; a disabled value means nothing
@@ -132,17 +161,25 @@ def stamp(values: dict, notes: str = "", parent: str = "") -> dict:
     return rec
 
 
-def same(a: float, b: float) -> bool:
+def same(a: float | str, b: float | str) -> bool:
+    if isinstance(a, str) or isinstance(b, str):
+        return a == b
     return abs(a - b) <= 1e-6 + 1e-6 * abs(b)
 
 
-def fmt(v: float) -> str:
-    return f"{v:g}"
+def fmt(v: float | str) -> str:
+    return v if isinstance(v, str) else f"{v:g}"
 
 
-def show(name: str, v: float) -> str:
+def bare(name: str, v: float | str) -> str:
+    """A value alone, as people read it: 0.4, Slope Lift, on."""
+    return ("on" if v else "off") if name in SWITCHES else fmt(v)
+
+
+def show(name: str, v: float | str) -> str:
     """One setting for people: show('fan_max', 50) -> 'max fan 50%'."""
-    return SETTINGS[name][2].format(fmt(v)) if name in SETTINGS else f"{name} {fmt(v)}"
+    text = bare(name, v)
+    return SETTINGS[name][2].format(text) if name in SETTINGS else f"{name} {text}"
 
 
 def find(records: dict[str, dict], preset: str, parent: str) -> tuple[str, dict] | None:
@@ -159,7 +196,7 @@ def find(records: dict[str, dict], preset: str, parent: str) -> tuple[str, dict]
     return hits[0] if len(hits) == 1 else None
 
 
-def compare(records: dict[str, dict], preset: str, parent: str, used: dict[str, float]) -> list[str]:
+def compare(records: dict[str, dict], preset: str, parent: str, used: dict[str, float | str]) -> list[str]:
     """Warnings for one slot: no calibration, another preset than the calibrated one, or values off."""
     hit = find(records, preset, parent)
     if hit is None:
@@ -167,7 +204,7 @@ def compare(records: dict[str, dict], preset: str, parent: str, used: dict[str, 
     name, rec = hit
     want = rec.get("values", {})
     diffs = [
-        f"{show(k, used[k])} (calibrated {fmt(v)})"
+        f"{show(k, used[k])} (calibrated {bare(k, v)})"
         for k, v in want.items()
         if k in used and not same(used[k], v)
     ]

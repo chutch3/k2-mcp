@@ -38,3 +38,19 @@ def test_check_gcode_survives_a_bad_record(gcode):
         assert "skipped because they aren't readable: PETG CF @K2" in out
     finally:
         calib.RECORD.unlink()
+
+
+def test_save_takes_travel_settings_and_checks_the_z_hop_type():
+    try:
+        out = run(
+            action="save",
+            filament="PETG @K2",
+            retraction=0.8,
+            z_hop=0.2,
+            z_hop_type="slope lift",
+            wipe_on_loops=True,
+        )
+        assert "retraction 0.8 mm, z-hop 0.2 mm, z-hop type Slope Lift, wipe on loops on" in out
+        assert "must be one of Auto Lift" in run(action="save", filament="PETG @K2", z_hop_type="sideways")
+    finally:
+        run(action="forget", filament="PETG @K2")

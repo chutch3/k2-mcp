@@ -197,7 +197,14 @@ def check(path: Path, records: dict[str, dict] | None = None, note: str = "") ->
         f"bed: {bed_type or '?'} | nozzle {cfg.get('nozzle_diameter', '?')} mm {cfg.get('nozzle_type', '')}"
         f" | brim {cfg.get('brim_type', '?')} {cfg.get('brim_width', '?')} mm"
         f" | supports {'on' if cfg.get('enable_support') == '1' else 'off'}"
-        f" | z-hop {cfg.get('z_hop', '?')} mm"
+    )
+    travel = calibration.slot_values(cfg, used[0]) if used else {}
+    out.append(
+        "travel: "
+        + " | ".join(
+            calibration.show(k, travel[k]) if k in travel else f"{k.replace('_', ' ')} ?"
+            for k in ("retraction", "z_hop", "z_hop_type", "wipe_on_loops")
+        )
     )
     tool_note = f"tool changes: {len(tools)}"
     if first_tool_line is not None:

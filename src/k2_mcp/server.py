@@ -890,9 +890,9 @@ async def check_gcode(path: str, project: str = "") -> str:
     """Check a sliced .gcode file before printing it (read-only, local file).
     Reports time, filament per CFS slot with temperatures and the settings that change part size
     (flow ratio, fan, hole/contour/elephant-foot compensation, shrinkage), bed type, brim, supports,
-    z-hop, whether it starts with a tool change, and each part's base, height and brim. Warns about
-    e.g. a tall narrow part without enough brim, and a filament whose settings differ from its
-    calibration (see calibration) or that was never calibrated.
+    retraction, z-hop and wipe on loops, whether it starts with a tool change, and each part's base,
+    height and brim. Warns about e.g. a tall narrow part without enough brim, and a filament whose
+    settings differ from its calibration (see calibration) or that was never calibrated.
     project= the .3mf it was sliced from also lists settings made on single parts (which the G-code
     doesn't hold, e.g. a model's required hole compensation) and the presets the project stores."""
     p = _gcode_path(path)
@@ -971,6 +971,10 @@ async def calibration(
     elephant_foot: float | None = None,
     pressure_advance: float | None = None,
     nozzle: float | None = None,
+    retraction: float | None = None,
+    z_hop: float | None = None,
+    z_hop_type: str = "",
+    wipe_on_loops: bool | None = None,
     notes: str = "",
 ) -> str:
     """Calibrated settings per OrcaSlicer filament preset, kept on this computer; check_gcode warns
@@ -978,7 +982,8 @@ async def calibration(
     save: filament is the preset name as OrcaSlicer shows it (e.g. "Fiberon PETG-rCF08 @K2").
     gcode= a slice made with the calibrated settings records all of them for that filament's slot
     (filament may be left out when the slice uses one filament); the named values (flow_ratio,
-    fan_max %, hole_comp mm, ...) set or override single ones. Save only values the user confirmed."""
+    fan_max %, hole_comp mm, retraction mm, z_hop mm, z_hop_type e.g. "Slope Lift", wipe_on_loops,
+    ...) set or override single ones. Save only values the user confirmed."""
     try:
         records, bad = calib.load_checked()
     except RuntimeError as e:
@@ -1034,8 +1039,17 @@ async def calibration(
         "elephant_foot": elephant_foot,
         "pressure_advance": pressure_advance,
         "nozzle": nozzle,
+        "retraction": retraction,
+        "z_hop": z_hop,
+        "wipe_on_loops": None if wipe_on_loops is None else int(wipe_on_loops),
     }
     values |= {k: float(v) for k, v in given.items() if v is not None}
+    if z_hop_type:
+        choices = calib.CHOICES["z_hop_type"]
+        match = next((c for c in choices if c.lower() == z_hop_type.strip().lower()), None)
+        if match is None:
+            return f"refused: z_hop_type must be one of {', '.join(choices)}"
+        values["z_hop_type"] = match
     if not filament:
         return "refused: name the filament preset to save"
     if not values:
