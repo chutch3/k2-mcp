@@ -13,6 +13,13 @@ NOISE = (
     "Serial_485: got",
 )
 BEFORE_S, CLIENTS_S, MAX_ERRORS = 30, 60, 8
+# note: logged at INFO, but they are what actually stopped the boards
+BOARD = re.compile(
+    r"MCU '[^']+' shutdown|Timer too close|Stepper too far in past|Lost communication|Rescheduled timer"
+)
+TEMP = re.compile(r"extruder: target=([\d.]+) temp=([\d.]+)")
+FROZEN = re.compile(r"EVENT LOOP BLOCKED: ([\d.]+) seconds")
+GAP_S = 5  # note: klippy.log writes stats every few seconds; a longer silence is a stall
 DEVICES = (
     ("Android", "Android"),
     ("iPhone", "iPhone"),
@@ -78,6 +85,81 @@ def clients(moonraker: str, before: datetime) -> list[str]:
     return [text for _, text in sorted(out)]
 
 
+def _stamp(line: str) -> float | None:
+    """Seconds (with milliseconds) of a log line's timestamp, for finding gaps."""
+    m = re.search(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)(?:[,.](\d{3}))?", line[:40])
+    if not m:
+        return None
+    t = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").timestamp()
+    return t + (int(m.group(2)) / 1000 if m.group(2) else 0)
+
+
+def _before(lines: list[str], start: datetime, when: datetime) -> list[str]:
+    return [line for line in lines if (t := _when(line)) is not None and start <= t <= when]
+
+
+def _collapse(lines: list[str]) -> list[str]:
+    """'HH:MM:SS message' per distinct message, with how often it repeated."""
+    seen: dict[str, list] = {}
+    for line in lines:
+        text = re.sub(r"^.*?\] \[[^\]]*\] ", "", line).strip()[:160]
+        t = _when(line)
+        seen.setdefault(text, [t, 0])[1] += 1
+    return [
+        f"{t:%H:%M:%S} {text}" + (f" (×{n})" if n > 1 else "")
+        for text, (t, n) in seen.items()
+        if t is not None
+    ]
+
+
+def _story(window: list[str], moonraker: str, start: datetime, when: datetime) -> list[str]:
+    """Board shutdowns, the last nozzle reading, freezes, and what they point to."""
+    out = []
+    boards = [line for line in window if BOARD.search(line)]
+    if boards:
+        out.append("  board messages before it:\n    " + "\n    ".join(_collapse(boards)[-MAX_ERRORS:]))
+    temps = [(line, m) for line in window if (m := TEMP.search(line))]
+    if temps:
+        line, m = temps[-1]
+        t = _when(line)
+        out.append(
+            f"  last nozzle reading: {float(m.group(2)):.1f}/{float(m.group(1)):.0f}°C at {t:%H:%M:%S}"
+        )
+    gaps, prev = [], None
+    for line in window:
+        t = _stamp(line)
+        if t is None:
+            continue
+        if prev is not None and t - prev >= GAP_S:
+            gaps.append((prev, t))
+        prev = t
+    blocked = [
+        float(m.group(1))
+        for line in moonraker.splitlines()
+        if (m := FROZEN.search(line))
+        and (t := _when(line))
+        and start <= t <= when + timedelta(seconds=CLIENTS_S)
+    ]
+    froze = bool(gaps or blocked)
+    if gaps:
+        a, b = max(gaps, key=lambda g: g[1] - g[0])
+        out.append(
+            f"  klippy.log went silent for {b - a:.0f} s "
+            f"({datetime.fromtimestamp(a):%H:%M:%S}–{datetime.fromtimestamp(b):%H:%M:%S})"
+        )
+    if blocked:
+        out.append(f"  moonraker.log: its event loop was blocked for {max(blocked):.0f} s")
+    stalled = any("too far in past" in b or "Timer too close" in b for b in boards)
+    if froze and stalled:
+        out.append(
+            "  cause: the printer's own computer stalled, so moves reached the boards too late and they "
+            "shut down; a heater error at the same time is a side effect (no readings from a stopped "
+            "board). Low memory is the usual reason: check the printer computer's free memory below, "
+            "and turn the printer off and on to free it"
+        )
+    return out
+
+
 def last_shutdown(klippy: str, moonraker: str = "") -> str | None:
     """What klippy.log (and moonraker.log) say about the latest shutdown, or None if there is none."""
     lines = klippy.splitlines()
@@ -102,6 +184,8 @@ def last_shutdown(klippy: str, moonraker: str = "") -> str | None:
                 continue
             if not any(n in line for n in NOISE):
                 errors.append(line[:200])
+        window = _before(lines[:at], start, when)
+        out.extend(_story(window, moonraker, start, when))
         out.append(
             f"  errors in the {BEFORE_S} s before:"
             + (

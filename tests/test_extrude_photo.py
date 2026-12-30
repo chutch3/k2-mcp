@@ -205,9 +205,10 @@ def test_cold_nozzle_without_a_temperature_is_refused(monkeypatch, printer):
     assert asyncio.run(server.clean_nozzle(nozzle=120)).startswith("refused: nozzle must be 180")
 
 
-def test_refused_without_xy_homed(monkeypatch, printer):
-    monkeypatch.setattr(server, "_idle_state", idle(homed="z"))
-    assert "X and Y not homed" in asyncio.run(server.clean_nozzle())
+def test_refused_unless_every_axis_is_homed(monkeypatch, printer):
+    for homed in ("z", "xy"):
+        monkeypatch.setattr(server, "_idle_state", idle(homed=homed))
+        assert "every axis must be homed" in asyncio.run(server.clean_nozzle())
     assert printer == []
 
 
