@@ -37,15 +37,14 @@ to localhost only. The `snapshot` tool starts the bridge when it's needed.
 | `move`, `extrude` | move the toolhead to a named spot or X/Y within the axis limits; push or retract filament through a hot nozzle; `extrude(photo=True)` is a flow test that pushes the strand out at the bed centre and photographs it (`raise_bed=True` brings the empty bed up under it) |
 | `load`, `unload` | load a CFS slot to the toolhead (`load("A")`, or `"2B"` for another unit) the way the touchscreen does: heat, cut and pull back the old filament, feed, flush and park; unload the toolhead back into the CFS. Each checks the CFS and the toolhead sensor afterwards and says if they disagree |
 | `moisture_test` | check whether the loaded filament is wet: heat to its print temperature, push a slow test strand out at the bed centre in view of the camera, cool it with the part fan and photograph it, then wipe the nozzle with the printer's own routine and turn the heater off; `raise_bed=True` (bed empty) brings the bed up under the nozzle so the strand lands on the plate, homing Z first while the nozzle is cool |
-| `clean_nozzle` | wipe the nozzle on the silicone wiper at the purge spot with the printer's own routine (the wipe a print starts with); a cool nozzle is heated for it (`nozzle=` or a calibrated `filament=`) and turned off again; hard buildup still needs a brass brush; needs every axis homed |
+| `clean_nozzle` | wipe the nozzle on the silicone wiper at the purge spot with the printer's own routine (the wipe a print starts with); a cool nozzle is heated for it (`nozzle=`) and turned off again; hard buildup still needs a brass brush; needs every axis homed |
 | `pause`, `resume`, `cancel` | job control (`cancel` needs `confirm=True`) |
 | `snapshot`, `light` | camera frame (optional zoom/crop; `inspect=True` brings the bed up into view after a print, see below); chamber light |
 | `timelapses`, `download_timelapse` | list and download the printer's own timelapse videos |
 | `files`, `upload`, `history` | G-code on the printer, upload (optionally start), past jobs |
-| `check_gcode` | read a local sliced file before printing: time, filament per CFS slot and temperatures, the settings that change part size (flow, fan, hole/contour/elephant-foot compensation, shrinkage), brim/supports, retraction, z-hop and wipe on loops, each part's base, height and brim, with warnings, including a filament that doesn't match its calibration, and (printer reachable) a tool whose CFS slot is missing, empty or holds another material, and a filament whose slice leaves pressure advance to whatever the printer holds (with that value); with `project=` the `.3mf` it came from, also the settings made on single parts and the presets the project stores |
+| `check_gcode` | read a local sliced file before printing: time, filament per CFS slot and temperatures, the settings that change part size (flow, fan, hole/contour/elephant-foot compensation, shrinkage), brim/supports, retraction, z-hop and wipe on loops, each part's base, height and brim, with warnings, and (printer reachable) a tool whose CFS slot is missing, empty or holds another material, and a filament whose slice leaves pressure advance to whatever the printer holds (with that value); with `project=` the `.3mf` it came from, also the settings made on single parts and the presets the project stores |
 | `measure_gcode` | sizes a slice will print at one height: each part's outside there and overall, and its holes (round, hex across flats, or slot), after the slicer's compensation |
 | `calibration_math` | new flow ratio from a flow ratio pass, hole compensation from the tolerance test, with what the test's labels mean |
-| `calibration` | keep the settings each filament was calibrated to (flow ratio, fan, hole compensation, retraction, z-hop, ...) on this computer, so `check_gcode` can warn when a slice drifts from them |
 | `diagnose` | recent errors from the console (timestamped, optionally only the last N minutes) and `klippy.log`, with known K2 codes explained; the latest shutdown: when, why, errors and board shutdowns in the 30 s before, the last nozzle reading, whether the printer's computer froze (and that a heater error then is only a side effect), and which apps connected just before (an emergency stop tapped on a phone's web page shows up here); the printer computer's free memory |
 | `restart_firmware` | restart Klipper (`FIRMWARE_RESTART`) to clear a shutdown; refused during a print or screen routine on a ready printer, waits until ready; heaters go off and axes need homing |
 | `printer_config` | read the printer's loaded Klipper configuration (read-only): every section grouped by kind, or one section or setting by exact or partial name, e.g. `printer_config("chamber")` or `printer_config("extruder", "max_temp")`; long macro bodies cut unless `full=True`, password-like keys hidden |
@@ -63,14 +62,12 @@ confirmed, when that file was replaced after it printed, or when the bed is alre
 close. If a print starts meanwhile the bed is left alone. It assumes the last print is what is on
 the bed, so don't use it after putting something taller there.
 
-### Calibration record
+### Filament settings
 
-After calibrating a filament (OrcaSlicer's flow ratio and tolerance tests), save the result from a
-slice made with the final settings: `calibration("save", gcode="~/part.gcode")`, or give single
-values such as `flow_ratio=0.812`. It is kept per OrcaSlicer filament preset in
-`~/.config/k2-mcp/calibration.json` (or `$K2_CONFIG_DIR`). `check_gcode` then warns when a slice
-uses other values or another preset, which is what happens when an older project brings back its
-own copy of the uncalibrated system filament, and flags filaments that were never calibrated.
+A filament's calibrated settings live in its OrcaSlicer filament preset: save the preset once a
+calibration settles a value. A project (.3mf) stores its own copy of every preset it uses and
+OrcaSlicer loads that copy when the project opens, so an older project can bring back old values;
+pick the filament preset again after opening it to get the saved one.
 Settings set on single parts in OrcaSlicer aren't written into the G-code; pass the project to
 `check_gcode(path, project="~/model.3mf")` to list them, along with the presets the project
 stores (OrcaSlicer loads those when it opens the project, in place of your saved ones).

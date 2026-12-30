@@ -4,7 +4,6 @@ import zipfile
 
 from conftest import square
 
-from k2_mcp import calibration as calib
 from k2_mcp import calmath, projectfile
 from k2_mcp.gcodefeatures import describe_hole, features
 
@@ -88,12 +87,10 @@ def test_project_lists_part_settings_and_stored_presets(tmp_path):
     with zipfile.ZipFile(proj, "w") as z:
         z.writestr(projectfile.MODEL_SETTINGS, MODEL)
         z.writestr(projectfile.PROJECT_SETTINGS, __import__("json").dumps(stored))
-    recs = {"PETG CF @K2": calib.stamp({"flow_ratio": 0.812}, parent="PETG CF @System")}
-    out = projectfile.describe(proj, recs)
+    out = projectfile.describe(proj)
     assert "plate 1 Barrel:" in out and "barrel (slot A): xy_contour_compensation -1" in out
     assert "stock" not in out and "source_offset" not in out
     assert "stored slot A: PETG CF @System (flow 0.95)" in out
-    assert "not your calibrated preset PETG CF @K2" in out
 
 
 def _with_speed_lines(walls: list[str], every: int = 3) -> list[str]:

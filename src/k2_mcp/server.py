@@ -21,11 +21,10 @@ import anyio
 import httpx
 from mcp.server.mcpserver import Image, MCPServer
 
-from k2_mcp import calibration as calib
 from k2_mcp import calmath, cfs, config, health, logs, printerconfig, projectfile
 from k2_mcp import dry as drying
 from k2_mcp.creality import CREALITY_ERRORS, creality, creality_set
-from k2_mcp.gcodecheck import check, parents, presets, settings, used_slots
+from k2_mcp.gcodecheck import check
 from k2_mcp.gcodefeatures import features
 from k2_mcp.gcodefile import layer_offset
 from k2_mcp.notify import Ntfy
@@ -1097,25 +1096,14 @@ async def _filament_at_toolhead() -> bool | None:
         return None
 
 
-def _moisture_temp(filament: str, nozzle: float | None) -> float | str:
-    if nozzle is not None:
-        return nozzle
-    if not filament:
-        return "refused: give nozzle= (the filament's print temperature) or a calibrated filament="
-    try:
-        records, _ = calib.load_checked()
-    except RuntimeError as e:
-        return f"refused: {e}"
-    rec = records.get(filament)
-    t = (rec or {}).get("values", {}).get("nozzle") if rec else None
-    if t is None:
-        return f"refused: no calibrated nozzle temperature for {filament!r}; give nozzle="
-    return float(t)
+def _moisture_temp(nozzle: float | None) -> float | str:
+    if nozzle is None:
+        return "refused: give nozzle= (the filament's print temperature, from its OrcaSlicer preset)"
+    return nozzle
 
 
 @mcp.tool()
 async def moisture_test(
-    filament: str = "",
     nozzle: float | None = None,
     mm: float = 50,
     speed: float = 2,
@@ -1127,7 +1115,7 @@ async def moisture_test(
     to the bed centre where the camera sees it, slowly pushes out a test strand, cools it with the
     part fan and photographs it. Then (clean=True) the nozzle goes to the purge spot, is wiped by
     the printer's own cleaning routine and the heater is turned off.
-    nozzle = °C, or filament = a preset with a calibrated nozzle temperature. mm (max 100) at
+    nozzle = the filament's print temperature in °C. mm (max 100) at
     speed mm/s (max 5; slow makes popping easier to hear). The filament must already be loaded
     to the toolhead. Tell the user first so they can listen at the nozzle.
     raise_bed=True, only once the user confirms the bed is empty, brings the bed up to
@@ -1138,7 +1126,7 @@ async def moisture_test(
         return f"refused: mm must be above 0 and at most {MOISTURE_MAX_MM}"
     if not 0 < speed <= MAX_EXTRUDE_SPEED:
         return f"refused: speed must be above 0 and at most {MAX_EXTRUDE_SPEED} mm/s"
-    temp = _moisture_temp(filament, nozzle)
+    temp = _moisture_temp(nozzle)
     if isinstance(temp, str):
         return temp
     if not MOISTURE_MIN_C <= temp <= MAX_NOZZLE:
@@ -1250,12 +1238,12 @@ async def _moisture_cleanup(wipe: bool, heater_off: bool = True) -> str:
 
 @mcp.tool()
 @_serial
-async def clean_nozzle(nozzle: float | None = None, filament: str = "") -> str:
+async def clean_nozzle(nozzle: float | None = None) -> str:
     """Wipe the nozzle on the printer's silicone wiper at the purge spot, with the firmware's own
     routine (BOX_GO_TO_EXTRUDE_POS + BOX_NOZZLE_CLEAN, the wipe a print starts with), e.g. after
     a test strand or before a print. Only when no print or screen routine runs and X and Y are
     homed. A nozzle already at 180°C or more is wiped as it is and its heater left alone; a cooler
-    one is first heated to nozzle °C (or the calibrated temperature of filament=) and turned off
+    one is first heated to nozzle °C and turned off
     again afterwards. It only wipes off soft ooze: hard or burnt buildup needs a brass brush on the
     hot nozzle, which the user does by hand."""
     st, refusal = await _idle_state()
@@ -1269,7 +1257,7 @@ async def clean_nozzle(nozzle: float | None = None, filament: str = "") -> str:
     hot = st["s"]["extruder"]["temperature"]
     heated = None
     if hot < CLEAN_MIN_C:
-        temp = _moisture_temp(filament, nozzle)
+        temp = _moisture_temp(nozzle)
         if isinstance(temp, str):
             return temp.replace("refused:", f"refused: the nozzle is {hot:.0f}°C, too cool to wipe;", 1)
         if not CLEAN_MIN_C <= temp <= MAX_NOZZLE:
@@ -1471,8 +1459,8 @@ async def check_gcode(path: str, project: str = "") -> str:
     Reports time, filament per CFS slot with temperatures and the settings that change part size
     (flow ratio, fan, hole/contour/elephant-foot compensation, shrinkage), bed type, brim, supports,
     retraction, z-hop and wipe on loops, whether it starts with a tool change, and each part's base,
-    height and brim. Warns about e.g. a tall narrow part without enough brim, and a filament whose
-    settings differ from its calibration (see calibration) or that was never calibrated. With the
+    height and brim. Warns about e.g. a tall narrow part without enough brim, or pressure advance
+    left to whatever the printer holds. The filament's settings live in its OrcaSlicer preset. With the
     printer reachable it also checks each tool against its CFS slot (up to 4 units, or none and the
     spool holder): a missing unit, an empty slot or another material is a warning, another colour or
     variant a note.
@@ -1481,12 +1469,7 @@ async def check_gcode(path: str, project: str = "") -> str:
     p = _gcode_path(path)
     if isinstance(p, str):
         return p
-    try:
-        records, bad = calib.load_checked()
-        note = ""
-    except RuntimeError as e:
-        records, bad, note = None, [], f"\n(calibration not checked: {e})"
-    skipped = f"calibration entries skipped because they aren't readable: {', '.join(bad)}" if bad else ""
+    note = ""
     loaded, live_pa = None, None
     try:
         q = await asyncio.wait_for(_query("box", "filament_rack", "extruder"), timeout=8)
@@ -1495,18 +1478,13 @@ async def check_gcode(path: str, project: str = "") -> str:
     except Exception as e:  # noqa: BLE001
         # important: the file check works offline; only the CFS comparison needs the printer
         note += f"\n(CFS not checked: the printer didn't answer: {e or 'no reply in 8 s'})"
-    try:
-        out = await asyncio.to_thread(check, p, records, skipped, loaded, live_pa)
-    except Exception as e:  # noqa: BLE001
-        # important: a bad calibration entry must never stop the slice check itself
-        records, note = None, f"\n(calibration not checked: {e})"
-        out = await asyncio.to_thread(check, p)
+    out = await asyncio.to_thread(check, p, loaded, live_pa)
     if project:
         proj = Path(project).expanduser()
         if proj.suffix.lower() != ".3mf" or not proj.is_file():
             return out + f"\nproject not read: {proj} is not an existing .3mf file" + note
         try:
-            out += "\n" + await asyncio.to_thread(projectfile.describe, proj, records)
+            out += "\n" + await asyncio.to_thread(projectfile.describe, proj)
         except (
             OSError,
             ValueError,
@@ -1548,108 +1526,6 @@ async def calibration_math(test: str, current: float = 0.0, result: float | None
     if test == "tolerance":
         return calmath.tolerance(result, current)
     return "refused: test must be flow_pass1, flow_pass2 or tolerance"
-
-
-@mcp.tool()
-async def calibration(
-    action: str = "show",
-    filament: str = "",
-    gcode: str = "",
-    flow_ratio: float | None = None,
-    fan_max: float | None = None,
-    hole_comp: float | None = None,
-    contour_comp: float | None = None,
-    elephant_foot: float | None = None,
-    pressure_advance: float | None = None,
-    nozzle: float | None = None,
-    retraction: float | None = None,
-    z_hop: float | None = None,
-    z_hop_type: str = "",
-    wipe_on_loops: bool | None = None,
-    notes: str = "",
-) -> str:
-    """Calibrated settings per OrcaSlicer filament preset, kept on this computer; check_gcode warns
-    when a slice doesn't match them. action: show | save | forget.
-    save: filament is the preset name as OrcaSlicer shows it (e.g. "Fiberon PETG-rCF08 @K2").
-    gcode= a slice made with the calibrated settings records all of them for that filament's slot
-    (filament may be left out when the slice uses one filament); the named values (flow_ratio,
-    fan_max %, hole_comp mm, retraction mm, z_hop mm, z_hop_type e.g. "Slope Lift", wipe_on_loops,
-    ...) set or override single ones. Save only values the user confirmed."""
-    try:
-        records, bad = calib.load_checked()
-    except RuntimeError as e:
-        return str(e)
-    skipped = f"\n(skipped unreadable entries: {', '.join(bad)})" if bad else ""
-    if action == "show":
-        if not records:
-            return f"no calibrations recorded yet ({calib.RECORD})" + skipped
-        return "\n".join(calib.describe(n, r) for n, r in sorted(records.items())) + skipped
-    if action == "forget":
-        if filament not in records:
-            return f"nothing recorded for {filament!r}"
-        records = calib.load()
-        records.pop(filament, None)
-        calib.save(records)
-        return f"forgot {filament}"
-    if action != "save":
-        return "refused: action must be show, save or forget"
-    values, parent = {}, ""
-    if gcode:
-        p = _gcode_path(gcode)
-        if isinstance(p, str):
-            return p
-        cfg = await asyncio.to_thread(settings, p)
-        names = presets(cfg)
-        if "filament used [g]" not in cfg:
-            return (
-                "refused: that file doesn't say which filaments it uses (no 'filament used [g]');"
-                " is it an OrcaSlicer slice?"
-            )
-        used = [i for i in used_slots(cfg) if i < len(names)]
-        if not used:
-            return "refused: that slice doesn't use any filament slot it names"
-        if filament:
-            # note: the same preset can sit in several slots; take the one the print uses
-            slots = [i for i, n in enumerate(names) if n == filament]
-            if not slots:
-                return f"refused: {filament!r} isn't in that slice (it has {', '.join(names)})"
-            slot = next((i for i in slots if i in used), slots[0])
-        elif len(used) == 1:
-            slot, filament = used[0], names[used[0]]
-        else:
-            several = ", ".join(names[i] for i in used)
-            return f"refused: the slice uses several filaments ({several}); name one"
-        values = calib.slot_values(cfg, slot)
-        par = parents(cfg)
-        parent = par[slot] if slot < len(par) else ""
-    given = {
-        "flow_ratio": flow_ratio,
-        "fan_max": fan_max,
-        "hole_comp": hole_comp,
-        "contour_comp": contour_comp,
-        "elephant_foot": elephant_foot,
-        "pressure_advance": pressure_advance,
-        "nozzle": nozzle,
-        "retraction": retraction,
-        "z_hop": z_hop,
-        "wipe_on_loops": None if wipe_on_loops is None else int(wipe_on_loops),
-    }
-    values |= {k: float(v) for k, v in given.items() if v is not None}
-    if z_hop_type:
-        choices = calib.CHOICES["z_hop_type"]
-        match = next((c for c in choices if c.lower() == z_hop_type.strip().lower()), None)
-        if match is None:
-            return f"refused: z_hop_type must be one of {', '.join(choices)}"
-        values["z_hop_type"] = match
-    if not filament:
-        return "refused: name the filament preset to save"
-    if not values:
-        return "refused: nothing to save; give gcode= or values such as flow_ratio"
-    # important: reload just before writing so a save made meanwhile isn't lost
-    records = calib.load()
-    rec = calib.update(records, filament, values, notes, parent)
-    calib.save(records)
-    return "saved " + calib.describe(filament, rec)
 
 
 @mcp.tool()
