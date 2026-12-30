@@ -1384,7 +1384,10 @@ async def wait(until: str = "change", timeout_min: float = 20, soak_min: float =
             if layer2 is not None and (s["virtual_sdcard"].get("file_position") or 0) >= layer2:
                 why = "first layer done"
         elif until == "layer" and state == "printing":
-            now = (ps.get("info") or {}).get("current_layer") or 0
+            # note: the K2 leaves print_stats.info.current_layer empty; the layer comes from Creality's status
+            now = int(
+                (await _cr(max_age=20)).get("layer") or (ps.get("info") or {}).get("current_layer") or 0
+            )
             if now >= layer:
                 why = f"layer {now} reached"
         elif until == "bed_soaked":

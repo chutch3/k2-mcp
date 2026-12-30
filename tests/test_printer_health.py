@@ -39,6 +39,26 @@ def test_wait_for_layer_needs_a_layer():
     assert asyncio.run(server.wait("layer")).startswith("refused: until='layer' needs layer=N")
 
 
+def test_wait_for_layer_reads_the_k2_layer_count(monkeypatch):
+    # note: the K2 leaves print_stats.info.current_layer empty; only Creality's status has the layer.
+    async def state(cr_age=None):
+        ps = {
+            "state": "printing",
+            "filename": "x.gcode",
+            "info": {"current_layer": None, "total_layer": None},
+        }
+        return {"ps": ps, "s": {}}
+
+    async def cr(max_age=0):
+        return {"layer": 61, "TotalLayer": 158}
+
+    monkeypatch.setattr(server, "_state", state)
+    monkeypatch.setattr(server, "_cr", cr)
+    monkeypatch.setattr(server, "_format", lambda st: "status")
+    out = asyncio.run(server.wait("layer", layer=60, timeout_min=1))
+    assert out.startswith("layer 61 reached")
+
+
 def _log(level: str, t: str, text: str) -> str:
     return f"[{level}] 2026-12-29 {t} [root] [x] {text}"
 
