@@ -22,7 +22,7 @@ import httpx
 from mcp.server.mcpserver import Image, MCPServer
 
 from k2_mcp import calibration as calib
-from k2_mcp import calmath, cfs, config, logs, printerconfig, projectfile
+from k2_mcp import calmath, cfs, config, health, logs, printerconfig, projectfile
 from k2_mcp import dry as drying
 from k2_mcp.creality import CREALITY_ERRORS, creality, creality_set
 from k2_mcp.gcodecheck import check, parents, presets, settings, used_slots
@@ -38,6 +38,9 @@ NO_HOST = "K2_HOST is not set: give the printer's IP or hostname in the K2_HOST 
 )
 MAX_BED, MAX_NOZZLE = 110, 300
 BLOCKED_GCODE = ("SAVE_CONFIG", "FIRMWARE_RESTART", "RESTART", "M112")
+# important: these make Klipper believe a position it hasn't measured (or move without one); the
+# printer's own routines then trust it, and on a K2 that slammed the head into the frame
+POSITION_GCODE = ("SET_KINEMATIC_POSITION", "FORCE_MOVE", "SET_STEPPER_ENABLE")
 
 KNOWN_CODES = {
     "key768": "G28 Z detection timeout: the bed-height probe failed during homing. "
@@ -237,6 +240,7 @@ async def _state(cr_age: float | None = CR_MAX_AGE_S) -> dict:
         "idle_timeout",
         "temperature_sensor chamber_temp",
         "webhooks",
+        "filament_switch_sensor filament_sensor",
     )
     ps = s["print_stats"]
     meta = await _metadata(ps.get("filename", ""))
@@ -268,6 +272,21 @@ def _cfs_lines(box: dict, rack: dict | None = None) -> list[str]:
     elif not out:
         out.append("CFS: none connected")
     return out
+
+
+def _sensor_text(sensor: dict | None) -> str:
+    if not sensor or sensor.get("filament_detected") is None:
+        return ""
+    return " | filament at toolhead" if sensor["filament_detected"] else " | no filament at toolhead"
+
+
+async def _host() -> str | None:
+    """The printer computer's memory and uptime line, None when Moonraker doesn't say."""
+    try:
+        r = await _req("GET", "/machine/proc_stats", tries=1, timeout=5)
+        return health.host_line(r.json()["result"])
+    except (RuntimeError, KeyError, ValueError):
+        return None
 
 
 def _format(st: dict) -> str:
@@ -317,6 +336,7 @@ def _format(st: dict) -> str:
         f"{bed['target']:.0f}°C | chamber {ch.get('temperature', 0):.0f}°C"
         f" | homed '{th.get('homed_axes', '')}'"
         + (f" | PA {ex['pressure_advance']:g}" if ex.get("pressure_advance") is not None else "")
+        + _sensor_text(s.get("filament_switch_sensor filament_sensor"))
     )
     if dried := drying.running():
         lines.append(
@@ -334,8 +354,10 @@ def _format(st: dict) -> str:
 @mcp.tool()
 async def status() -> str:
     """One compact snapshot: Klipper's state when it isn't ready, print state/file/progress/ETA/layer,
-    temps, live pressure advance, CFS slot colours, and whether a screen routine is running."""
-    return _format(await _state())
+    temps, live pressure advance, the toolhead filament sensor, CFS slot colours, whether a screen
+    routine is running, and the printer computer's free memory (with a warning when it's low)."""
+    host = await _host()
+    return _format(await _state()) + (f"\n{host}" if host else "")
 
 
 @mcp.tool()
@@ -866,7 +888,17 @@ async def move(spot: str = "", x: float | None = None, y: float | None = None, h
     y = pos[1] if y is None else y
     if not (x0 <= x <= x1 and y0 <= y <= y1):
         return f"refused: ({x:g}, {y:g}) is outside X {x0:g}–{x1:g}, Y {y0:g}–{y1:g}"
-    if await _gcode(f"G90\nG1 X{x:.1f} Y{y:.1f} F3000\nM400", 60) is None:
+    try:
+        done = await _gcode(f"G90\nG1 X{x:.1f} Y{y:.1f} F3000\nM400", 60)
+    except RuntimeError as e:
+        if "home axis first" in str(e).lower():
+            # note: the K2 only moves the head once Z is homed too
+            return (
+                f"{homed}refused by the printer: it needs every axis homed to move; heat(home=True) homes "
+                "them (Z touches the nozzle to the bed, so the bed must be empty under it)"
+            )
+        return f"{homed}move failed: {e}"
+    if done is None:
         return f"moving to X{x:.1f} Y{y:.1f}: {STILL_RUNNING}"
     return f"{homed}toolhead at X{x:.1f} Y{y:.1f}"
 
@@ -1231,8 +1263,9 @@ async def clean_nozzle(nozzle: float | None = None, filament: str = "") -> str:
         return "refused: a print is active"
     if refusal:
         return refusal
-    if not {"x", "y"} <= set(st["s"]["toolhead"].get("homed_axes", "")):
-        return "refused: X and Y not homed (home first with gcode('G28 X Y'))"
+    if set("xyz") - set(st["s"]["toolhead"].get("homed_axes", "")):
+        # important: the wipe's travel to the purge spot relies on a real home of every axis
+        return "refused: every axis must be homed first (heat(home=True) homes them; Z touches the bed)"
     hot = st["s"]["extruder"]["temperature"]
     heated = None
     if hot < CLEAN_MIN_C:
@@ -1296,16 +1329,25 @@ async def gcode(script: str) -> str:
     up = script.upper()
     if any(b in up for b in BLOCKED_GCODE):
         return f"refused: contains one of {BLOCKED_GCODE}"
+    if any(b in up for b in POSITION_GCODE):
+        return (
+            f"refused: {', '.join(b for b in POSITION_GCODE if b in up)} would set or bypass a position the "
+            "printer hasn't measured; home instead (move(home=True), heat(home=True)) or have the user move "
+            "the head by hand with the motors off"
+        )
     result = await _gcode(script)
     return f"result: {result}" if result is not None else STILL_RUNNING
 
 
 @mcp.tool()
-async def wait(until: str = "change", timeout_min: float = 20, soak_min: float = 15) -> str:
+async def wait(until: str = "change", timeout_min: float = 20, soak_min: float = 15, layer: int = 0) -> str:
     """Block until an event, then return status.
-    until: hot | bed_soaked | first_layer | paused | done | change.
+    until: hot | bed_soaked | first_layer | layer | paused | done | change.
+    layer = the print has reached layer `layer` (the printer's own count, as status shows it).
     hot = every heater with a target (nozzle, bed) is within 1 °C of it.
     Always returns early if the print errors, pauses, is cancelled or finishes. Max 55 min per call."""
+    if until == "layer" and layer < 1:
+        return "refused: until='layer' needs layer=N (1 or more)"
     deadline = time.monotonic() + min(timeout_min, 55) * 60
     start = await _state(cr_age=None)
     s0 = start["ps"]["state"]
@@ -1341,6 +1383,13 @@ async def wait(until: str = "change", timeout_min: float = 20, soak_min: float =
                     return "can't find layer markers in this file; use status() to follow it\n" + _format(st)
             if layer2 is not None and (s["virtual_sdcard"].get("file_position") or 0) >= layer2:
                 why = "first layer done"
+        elif until == "layer" and state == "printing":
+            # note: the K2 leaves print_stats.info.current_layer empty; the layer comes from Creality's status
+            now = int(
+                (await _cr(max_age=20)).get("layer") or (ps.get("info") or {}).get("current_layer") or 0
+            )
+            if now >= layer:
+                why = f"layer {now} reached"
         elif until == "bed_soaked":
             bed = s["heater_bed"]
             if bed["target"] <= 0:
@@ -1650,8 +1699,10 @@ async def _shutdown_story(klippy: str, size: int) -> str:
 @mcp.tool()
 async def diagnose(lines: int = 15, since_min: float = 0) -> str:
     """Recent errors/warnings from the console (with times) and klippy.log, known K2 codes explained,
-    and the latest shutdown: when, Klipper's reason, errors in the 30 s before it, and which apps
-    connected to the printer just before (an emergency stop from a phone's web page shows up here).
+    and the latest shutdown: when, Klipper's reason, errors and board shutdowns in the 30 s before
+    it, the nozzle reading just before, whether the printer's own computer froze, and which apps
+    connected just before (an emergency stop from a phone's web page shows up here); then the
+    printer computer's free memory.
     since_min limits the console to the last N minutes, e.g. 10 for "errors in the last 10 minutes"."""
     out = []
     try:
@@ -1683,6 +1734,8 @@ async def diagnose(lines: int = 15, since_min: float = 0) -> str:
         out.append(await _shutdown_story(klippy, size or len(klippy.encode())))
     except RuntimeError as e:
         out.append(f"klippy.log: {e}")
+    if host := await _host():
+        out.append(host)
     text = "\n".join(out)
     for code, why in KNOWN_CODES.items():
         if code in text:
