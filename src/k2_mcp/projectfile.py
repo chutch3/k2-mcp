@@ -6,8 +6,8 @@ import zipfile
 from pathlib import Path
 from xml.etree import ElementTree
 
-from k2_mcp import calibration
-from k2_mcp.gcodecheck import parents, slot_name
+from k2_mcp import slicesettings
+from k2_mcp.gcodecheck import slot_name
 
 MODEL_SETTINGS, PROJECT_SETTINGS = "Metadata/model_settings.config", "Metadata/project_settings.config"
 MAX_BYTES = 20 * 1024 * 1024
@@ -53,8 +53,8 @@ def _slot(meta: dict[str, str]) -> int | None:
     return int(v) - 1 if v.isdigit() and int(v) > 0 else None
 
 
-def describe(path: Path, records: dict[str, dict] | None = None) -> str:
-    """Per-part overrides by plate, plus the presets the project carries and how they match calibration."""
+def describe(path: Path) -> str:
+    """Per-part overrides by plate, plus the presets the project carries."""
     with zipfile.ZipFile(path) as z:
         model, project = _read(z, MODEL_SETTINGS), _read(z, PROJECT_SETTINGS)
     out = [f"project {path.name}:"]
@@ -105,8 +105,7 @@ def describe(path: Path, records: dict[str, dict] | None = None) -> str:
         if not isinstance(data, dict):
             raise ValueError(f"{PROJECT_SETTINGS} isn't a settings object")
         cfg = as_gcode_settings(data)
-        names = calibration.names(cfg.get("filament_settings_id", ""))
-        par = parents(cfg)
+        names = slicesettings.names(cfg.get("filament_settings_id", ""))
         comp = ", ".join(f"{k} {cfg[k]}" for k in PRESET_KEYS if k in cfg)
         out.append(
             f"  stored print preset: {cfg.get('print_settings_id', '?')}" + (f" ({comp})" if comp else "")
@@ -114,12 +113,9 @@ def describe(path: Path, records: dict[str, dict] | None = None) -> str:
         for i in sorted(used) or range(len(names)):
             if i >= len(names):
                 continue
-            vals = calibration.slot_values(cfg, i)
-            flow = calibration.fmt(vals["flow_ratio"]) if "flow_ratio" in vals else "?"
+            vals = slicesettings.slot_values(cfg, i)
+            flow = slicesettings.fmt(vals["flow_ratio"]) if "flow_ratio" in vals else "?"
             line = f"  stored slot {slot_name(i)}: {names[i]} (flow {flow})"
-            if records is not None:
-                warns = calibration.compare(records, names[i], par[i] if i < len(par) else "", vals)
-                line += "".join(f"\n    ! {w}" for w in warns)
             out.append(line)
         out.append(
             "  (OrcaSlicer loads these stored presets when the project opens, in place of your saved ones)"

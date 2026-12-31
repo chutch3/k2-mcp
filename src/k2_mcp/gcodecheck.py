@@ -8,7 +8,7 @@ import math
 import re
 from pathlib import Path
 
-from k2_mcp import calibration, cfs
+from k2_mcp import cfs, slicesettings
 
 SETTING = re.compile(r"^; ([\w \[\]()]+?) = (.*)$")
 AXIS = re.compile(r"([XYZE])(-?[\d.]+)")
@@ -79,7 +79,7 @@ def settings(path: Path) -> dict[str, str]:
 
 def used_slots(cfg: dict[str, str], tools: list[int] | None = None) -> list[int]:
     """Filament slots (0-based) the slice uses: those with filament weight, else the tool changes."""
-    grams = [calibration.number(g) or 0 for g in _slots(cfg.get("filament used [g]", ""))]
+    grams = [slicesettings.number(g) or 0 for g in _slots(cfg.get("filament used [g]", ""))]
     return [i for i, g in enumerate(grams) if g > 0] or sorted(set(tools or []))
 
 
@@ -89,36 +89,26 @@ def _known(lst: list[str], i: int) -> str:
 
 def presets(cfg: dict[str, str]) -> list[str]:
     """Filament preset name per slot; names may contain commas or semicolons inside their quotes."""
-    return calibration.names(cfg.get("filament_settings_id", ""))
-
-
-def parents(cfg: dict[str, str]) -> list[str]:
-    """Parent preset of each filament slot's preset ('' when it is a system preset itself)."""
-    names = presets(cfg)
-    # note: inherits_group lists the print preset's parent, then one per filament, then the printer's
-    group = calibration.names(cfg.get("inherits_group", ""))
-    return group[1 : 1 + len(names)] if len(group) == len(names) + 2 else [""] * len(names)
+    return slicesettings.names(cfg.get("filament_settings_id", ""))
 
 
 def _size_line(cfg: dict[str, str], i: int) -> str:
-    v = calibration.slot_values(cfg, i)
-    parts = [f"flow {calibration.fmt(v['flow_ratio'])}" if "flow_ratio" in v else "flow ?"]
-    if "shrink" in v and not calibration.same(v["shrink"], 100):
-        parts.append(f"shrink {calibration.fmt(v['shrink'])}%")
-    parts.append(f"fan max {calibration.fmt(v['fan_max'])}%" if "fan_max" in v else "fan max ?")
+    v = slicesettings.slot_values(cfg, i)
+    parts = [f"flow {slicesettings.fmt(v['flow_ratio'])}" if "flow_ratio" in v else "flow ?"]
+    if "shrink" in v and not slicesettings.same(v["shrink"], 100):
+        parts.append(f"shrink {slicesettings.fmt(v['shrink'])}%")
+    parts.append(f"fan max {slicesettings.fmt(v['fan_max'])}%" if "fan_max" in v else "fan max ?")
     if "pressure_advance" in v:
-        parts.append(f"PA {calibration.fmt(v['pressure_advance'])}")
+        parts.append(f"PA {slicesettings.fmt(v['pressure_advance'])}")
     return ", ".join(parts)
 
 
 def check(
     path: Path,
-    records: dict[str, dict] | None = None,
-    note: str = "",
     loaded: tuple[dict, dict] | None = None,
     live_pa: float | None = None,
 ) -> str:
-    """Summary of a slice; with `records` (calibration.load()) also how it compares to calibration.
+    """Summary of a slice; with `records` (slicesettings.load()) also how it compares to calibration.
     `note` is added to the warnings, e.g. that some calibration entries couldn't be read.
     `loaded` (Moonraker's box and filament_rack) also checks each tool against what its CFS slot
     holds. `live_pa` is the pressure advance the printer holds now, for filaments the slice leaves
@@ -176,7 +166,7 @@ def check(
             elif line.startswith("EXCLUDE_OBJECT_END"):
                 current = None
 
-    grams = [calibration.number(g) or 0 for g in _slots(cfg.get("filament used [g]", ""))]
+    grams = [slicesettings.number(g) or 0 for g in _slots(cfg.get("filament used [g]", ""))]
     used = used_slots(cfg, tools)
     names, types = presets(cfg), _slots(cfg.get("filament_type", ""))
     nozzle = _slots(cfg.get("nozzle_temperature", ""))
@@ -211,11 +201,11 @@ def check(
         f" | brim {cfg.get('brim_type', '?')} {cfg.get('brim_width', '?')} mm"
         f" | supports {'on' if cfg.get('enable_support') == '1' else 'off'}"
     )
-    travel = calibration.slot_values(cfg, used[0]) if used else {}
+    travel = slicesettings.slot_values(cfg, used[0]) if used else {}
     out.append(
         "travel: "
         + " | ".join(
-            calibration.show(k, travel[k]) if k in travel else f"{k.replace('_', ' ')} ?"
+            slicesettings.show(k, travel[k]) if k in travel else f"{k.replace('_', ' ')} ?"
             for k in ("retraction", "z_hop", "z_hop_type", "wipe_on_loops")
         )
     )
@@ -281,15 +271,8 @@ def check(
             now = f" (now {live_pa:g})" if live_pa is not None else ""
             warnings.append(
                 f"slot {slot_name(i)}: pressure advance is off in this slice, so the printer keeps the "
-                f"value it holds when the print starts{now}, perhaps another filament's; calibrate it "
-                "for this filament and turn it on in its preset"
+                f"value it holds when the print starts{now}, perhaps another filament's; turn it on "
+                "with this filament's value in its OrcaSlicer preset"
             )
-    if records is not None:
-        par = parents(cfg)
-        for i in used:
-            for w in calibration.compare(records, at(names, i), at(par, i), calibration.slot_values(cfg, i)):
-                warnings.append(f"slot {slot_name(i)}: {w}")
-    if note:
-        warnings.append(note)
     out.append("warnings:\n" + "\n".join(f"  - {w}" for w in warnings) if warnings else "warnings: none")
     return "\n".join(out)

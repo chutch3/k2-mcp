@@ -2,7 +2,6 @@ import asyncio
 
 import pytest
 
-from k2_mcp import calibration as calib
 from k2_mcp import server
 
 
@@ -66,18 +65,10 @@ def test_runs_the_whole_test_and_cleans_up(printer):
     assert any("popping" in str(o) for o in out)
 
 
-def test_uses_the_calibrated_temperature(printer):
-    sent, _ = printer
-    calib.save({"PETG CF @K2": calib.stamp({"nozzle": 255.0})})
-    asyncio.run(server.moisture_test(filament="PETG CF @K2"))
-    assert sent[0] == "M109 S255"
-
-
 @pytest.mark.parametrize(
     ("kwargs", "why"),
     [
         ({}, "give nozzle="),
-        ({"filament": "Unknown @K2"}, "no calibrated nozzle temperature"),
         ({"nozzle": 120}, "nozzle must be"),
         ({"nozzle": 260, "mm": 500}, "mm must be"),
         ({"nozzle": 260, "speed": 20}, "speed must be"),
