@@ -2,6 +2,51 @@
 
 <!-- version list -->
 
+## v0.3.0 (2026-12-31)
+
+### Features
+
+- Add a dry tool that holds the chamber at a filament's drying temperature with the bed and watches
+  it with phone alerts
+  ([`7fbdded`](https://github.com/chutch3/k2-mcp/commit/7fbddedd88f28e3eafc965bdda678ae3c38561f9))
+
+- Add a moisture test that pushes a slow strand out in view of the camera and photographs it
+  ([`f76c22f`](https://github.com/chutch3/k2-mcp/commit/f76c22fb47c7fcca5cc3379bb6b380d50cb0e472))
+
+- Add home option to move and move_bed
+  ([`9f929e4`](https://github.com/chutch3/k2-mcp/commit/9f929e49429a518c0206ba49d9e4cbf1d1cd3867))
+
+- Add load and unload tools that run the cfs routines for a chosen slot
+  ([`fa58a31`](https://github.com/chutch3/k2-mcp/commit/fa58a315be98c23443de38dca72039f1ee1abbcf))
+
+- Add photo option to extrude and wait option to heat
+  ([`149e3c7`](https://github.com/chutch3/k2-mcp/commit/149e3c7e078e9ddffef31d64ea0180a43b0c97b2))
+
+- Answer read-only status and snapshot commands on the ntfy topic and add a qr code setup
+  ([`b43d0c0`](https://github.com/chutch3/k2-mcp/commit/b43d0c0da6f416674bf452cc74de416791316056))
+
+- Record retraction, z-hop and wipe on loops in calibration and flag slices that differ
+  ([`97feae4`](https://github.com/chutch3/k2-mcp/commit/97feae4bcd7d8b2827545c8e45ecf8feea8b07d2))
+
+- Run the server, status, watch and snap as subcommands of k2-mcp and add a one-line status for
+  status bars
+  ([`e98e395`](https://github.com/chutch3/k2-mcp/commit/e98e395481ace647f3ab1ba6bcbca887329e6376))
+
+- Show klipper state, screen routines and live pressure advance, add restart_firmware and
+  printer_config, warn when a slice leaves pressure advance to the printer and explain the last
+  shutdown
+  ([`63c96ec`](https://github.com/chutch3/k2-mcp/commit/63c96eccd44e21192065b5dd4bf48ca6dacaba17))
+
+- Show printer memory and the filament sensor, wait for a layer, explain printer freezes in diagnose
+  and refuse made-up positions
+  ([`4773ea8`](https://github.com/chutch3/k2-mcp/commit/4773ea87346f552510431ec7cd45f8674870e79f))
+
+### Refactoring
+
+- Remove the calibration tool and its local record
+  ([`3d12111`](https://github.com/chutch3/k2-mcp/commit/3d12111f124ab60321348586992c51678e2589ba))
+
+
 ## v0.2.0 (2026-12-28)
 
 ### Bug Fixes
